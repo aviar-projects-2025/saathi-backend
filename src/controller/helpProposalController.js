@@ -352,8 +352,8 @@ export async function respondToHelpProposal(req, res) {
     // ────────────────────────────────────────────────
 
     const ride = await Ride.findById(matchedRide._id)
-      .populate("createdBy", "firstName lastName profileImage zipcode language")
-      .populate("actualDriver", "firstName lastName profileImage zipcode language")
+      .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
+      .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
       .lean();
 
     return res.status(200).json({
@@ -399,8 +399,8 @@ export async function updateHelpRideStatus(req, res) {
       { $set: update },
       { new: true }
     )
-      .populate("createdBy", "firstName lastName profileImage zipcode")
-      .populate("actualDriver", "firstName lastName profileImage zipcode");
+      .populate("createdBy", "firstName lastName profileImage zipcode ratingAvg ratingCount")
+      .populate("actualDriver", "firstName lastName profileImage zipcode ratingAvg ratingCount");
     if (!updatedRide) return sendError(res, 409, "Ride status changed concurrently. Refresh and try again.", "STATUS_RACE");
  
     return res.status(200).json({ success: true, message: `Ride ${nextStatus.toLowerCase()} successfully.`, data: updatedRide });

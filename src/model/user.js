@@ -80,7 +80,11 @@ const userSchema = new mongoose.Schema({
     },
     language: {
         type: [String],
-    }
+    },
+    // in models/User.js — inside userSchema
+    ratingAvg:   { type: Number, default: 0 },
+    ratingCount: { type: Number, default: 0 },
+    ratingSum:   { type: Number, default: 0 },
     // isVerified: {
     //   type: Boolean,
     //   default: false,

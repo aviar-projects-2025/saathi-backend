@@ -84,7 +84,7 @@ export const getMyTrips = async (req, res) => {
     await autoCompleteExpiredTrips(userId);
 
     const trips = await TravelBuddy.find({ createdBy: userId })
-      .populate("createdBy", "firstName lastName profileImage")
+      .populate("createdBy", "firstName lastName profileImage ratingAvg ratingCount")
       .sort({ createdAt: -1 })
       .lean();
 
@@ -275,7 +275,7 @@ export const getAllTrips = async (req, res) => {
     const query = { $and: and };
 
     const trips = await TravelBuddy.find(query)
-      .populate("createdBy", "firstName lastName profileImage languages")
+      .populate("createdBy", "firstName lastName profileImage languages ratingAvg ratingCount")
       .sort({ createdAt: -1 })
       .limit(50)
       .lean();

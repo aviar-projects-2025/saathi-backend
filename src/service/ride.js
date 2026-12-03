@@ -36,8 +36,8 @@ const fetchMyRideCategory = async ({ query, pageNumber, limitNumber, skip, sort 
   const totalRides = await Ride.countDocuments(safeQuery);
 
   const rides = await Ride.find(safeQuery)
-    .populate("createdBy", "firstName lastName profileImage zipcode language")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language")
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
     .sort(sort)
     .skip(skip)
     .limit(limitNumber)
@@ -263,8 +263,8 @@ export const getAllRideService = async ({
   const totalRides = await Ride.countDocuments(query);
 
   const rides = await Ride.find(query)
-    .populate("createdBy", "firstName lastName profileImage zipcode language")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language")
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
     .sort({ startTime: 1 })
     .skip(skip)
     .limit(limitNumber)
@@ -366,8 +366,8 @@ export const getMyRideCountsService = async ({ userId }) => {
    ═════════════════════════════════════════════════════════════ */
 export const getRideById = async (id) => {
   const ride = await Ride.findById(id)
-    .populate("createdBy", "firstName lastName profileImage zipcode language")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language");
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount");
 
   if (!ride) return null;
   const lean = typeof ride.toObject === "function" ? ride.toObject() : ride;
