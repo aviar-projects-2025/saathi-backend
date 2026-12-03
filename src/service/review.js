@@ -5,16 +5,15 @@ import User from "../model/user.js";
 
 /**
  * Inline aggregate update — no separate helper file.
- * `delta` is +1 for a new review, -1 for a deleted review.
+ * `delta` is +1 for a new review.
  * `rating` is only used when delta > 0 (the new rating being added).
- * For deletes/edits we recompute from the Review collection to stay exact.
+ * For edits/deletes we recompute from the Review collection to stay exact.
  */
 const applyRatingAggregate = async (userId, { delta = 0, rating = 0, recompute = false } = {}) => {
     if (!userId) return;
 
     // ---------- RECOMPUTE PATH (edit / delete) ----------
     if (recompute) {
-        const Review = (await import("../model/review.js")).default;
         const mongoose = (await import("mongoose")).default;
         const [agg] = await Review.aggregate([
             { $match: { revieweeId: new mongoose.Types.ObjectId(String(userId)) } },
@@ -56,7 +55,8 @@ const applyRatingAggregate = async (userId, { delta = 0, rating = 0, recompute =
                     },
                 },
             },
-        ]
+        ],
+        { updatePipeline: true }   // ★ required on Mongoose 9 for array-form updates
     );
 };
 
