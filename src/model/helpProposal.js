@@ -33,6 +33,14 @@ const helpProposalSchema = new mongoose.Schema(
       default: null,
     },
     respondedAt: { type: Date, default: null },
+
+    /* ★ NEW — snapshot of the requester's original request ride fields,
+       written at accept time so un-match can restore the request exactly.
+       All fields optional so existing docs stay valid. */
+    requestSnapshot: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
   },
   { timestamps: true }
 );

@@ -20,16 +20,13 @@ function sendError(res, status, message, code = "HELP_PROPOSAL_ERROR") {
   return res.status(status).json({ success: false, message, error: { code, message } });
 }
 
-/* ─── NEW HELPER: Attach signed profile URL ─── */
+/* ─── Attach signed profile URL ─── */
 const signUserProfile = async (user) => {
   if (!user || typeof user !== "object") return user;
-  
   const userData = typeof user.toObject === "function" ? user.toObject() : { ...user };
-  
   if (!userData.profileImage) {
     return { ...userData, profileImageUrl: null };
   }
-  
   try {
     return {
       ...userData,
@@ -40,7 +37,6 @@ const signUserProfile = async (user) => {
     return { ...userData, profileImageUrl: null };
   }
 };
-/* ───────────────────────────────────────────── */
 
 function publicOfferDetails(input, requestRide) {
   const source = input && typeof input === "object" ? input : {};
@@ -80,9 +76,6 @@ export async function createHelpProposal(req, res) {
   const helperId = currentUserId(req);
   const { requestRideId, offerDetails } = req.body || {};
 
-  console.log(requestRideId,'Request Id')
-  console.log(offerDetails,'offerDetails')
-
   try {
     if (!helperId) return sendError(res, 401, "Authentication is required.", "UNAUTHENTICATED");
     if (!mongoose.isValidObjectId(requestRideId)) return sendError(res, 400, "Invalid request ride ID.", "INVALID_RIDE_ID");
@@ -115,7 +108,6 @@ export async function createHelpProposal(req, res) {
       status: "PENDING",
     });
 
-    // ─── NOTIFICATION LOGIC ───
     try {
       const helperUser = await User.findById(helperId).select("firstName lastName");
       const notif = buildNotification({
@@ -150,17 +142,16 @@ export async function createHelpProposal(req, res) {
     } catch (notifError) {
       console.error("[I_CAN_HELP][API] Notification failed, but proposal was created:", notifError);
     }
-    // ───────────────────────────
 
     const result = await HelpProposal.findById(proposal._id)
       .populate("helperId", "firstName lastName profileImage zipcode")
       .populate("requestRideId")
       .lean();
-      
+
     if (result && result.helperId) {
       result.helperId = await signUserProfile(result.helperId);
     }
-      
+
     return res.status(201).json({ success: true, message: "Your offer to help was sent.", data: result });
   } catch (error) {
     errLog("create:failed", { traceId, message: error?.message, stack: error?.stack });
@@ -219,8 +210,7 @@ export async function respondToHelpProposal(req, res) {
         { new: true }
       );
       if (!updated) return sendError(res, 409, "This proposal was already processed.", "PROPOSAL_RACE");
-      
-      // ─── NOTIFICATION LOGIC (REJECT) ───
+
       try {
         const notif = buildNotification({ type: "help_proposal_rejected" });
         const notification = await createNotificationService({
@@ -239,7 +229,6 @@ export async function respondToHelpProposal(req, res) {
       } catch (err) {
         console.error("[I_CAN_HELP][API] Reject notification failed:", err);
       }
-      // ───────────────────────────────
 
       return res.status(200).json({ success: true, message: "Offer rejected. Your ride request remains open.", data: updated });
     }
@@ -291,12 +280,19 @@ export async function respondToHelpProposal(req, res) {
 
     const accepted = await HelpProposal.findOneAndUpdate(
       { _id: proposal._id, requesterId, status: "PENDING" },
-      { $set: { status: "ACCEPTED", confirmedRideId: matchedRide._id, respondedAt: new Date() } },
+      {
+        $set: {
+          status: "ACCEPTED",
+          confirmedRideId: matchedRide._id,
+          respondedAt: new Date(),
+          /* ★ Snapshot the request's original fields so un-match can restore them */
+          requestSnapshot: originalFields,
+        },
+      },
       { new: true }
     );
     if (!accepted) throw new Error("Proposal status changed while acceptance was being processed.");
 
-    // Find other proposals that will be rejected so we can notify them
     const otherProposals = await HelpProposal.find({
       requestRideId: requestRide._id,
       _id: { $ne: proposal._id },
@@ -308,9 +304,7 @@ export async function respondToHelpProposal(req, res) {
       { $set: { status: "REJECTED", respondedAt: new Date() } }
     );
 
-    // ─── NOTIFICATION LOGIC (ACCEPT & AUTO-REJECT) ───
     try {
-      // 1. Notify the accepted helper
       const acceptNotif = buildNotification({ type: "help_proposal_accepted" });
       const acceptNotification = await createNotificationService({
         userId: proposal.helperId,
@@ -320,8 +314,6 @@ export async function respondToHelpProposal(req, res) {
         data: { rideId: matchedRide._id, proposalId: proposal._id },
       });
 
-      console.log(acceptNotification,'acceptNotification')
-      
       emitNotification(proposal.helperId.toString(), {
         _id: acceptNotification._id,
         type: "help_proposal_accepted",
@@ -329,7 +321,6 @@ export async function respondToHelpProposal(req, res) {
         data: { rideId: matchedRide._id, proposalId: proposal._id },
       });
 
-      // 2. Notify the auto-rejected helpers
       const rejectNotif = buildNotification({ type: "help_proposal_rejected" });
       for (const other of otherProposals) {
         const notif = await createNotificationService({
@@ -349,7 +340,6 @@ export async function respondToHelpProposal(req, res) {
     } catch (err) {
       console.error("[I_CAN_HELP][API] Accept/Reject notifications failed:", err);
     }
-    // ────────────────────────────────────────────────
 
     const ride = await Ride.findById(matchedRide._id)
       .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
@@ -373,6 +363,179 @@ export async function respondToHelpProposal(req, res) {
   }
 }
 
+/* ═════════════════════════════════════════════════════════════
+   ★ UN-MATCH — either party releases the matched pair.
+   The request ride goes back to OPEN with the requester's
+   original fields restored. The proposal is CANCELLED.
+   Other rejected proposals are NOT resurrected.
+   Blocked once the ride is Started / Completed / Cancelled.
+   ═════════════════════════════════════════════════════════════ */
+export async function unmatchHelpProposal(req, res) {
+  const userId = currentUserId(req);
+  const { id } = req.params;
+
+  try {
+    if (!userId) return sendError(res, 401, "Authentication is required.", "UNAUTHENTICATED");
+    if (!mongoose.isValidObjectId(id)) return sendError(res, 400, "Invalid proposal ID.", "INVALID_PROPOSAL_ID");
+
+    const proposal = await HelpProposal.findById(id);
+    if (!proposal) return sendError(res, 404, "Proposal not found.", "PROPOSAL_NOT_FOUND");
+    if (proposal.status !== "ACCEPTED") {
+      return sendError(res, 409, "Only an accepted match can be un-matched.", "NOT_MATCHED");
+    }
+
+    const isRequester = String(proposal.requesterId) === String(userId);
+    const isHelper = String(proposal.helperId) === String(userId);
+    if (!isRequester && !isHelper) {
+      return sendError(res, 403, "Only the requester or the helper can un-match this ride.", "NOT_PARTY_TO_MATCH");
+    }
+
+    const ride = await Ride.findById(proposal.confirmedRideId || proposal.requestRideId);
+    if (!ride) return sendError(res, 404, "Matched ride not found.", "RIDE_NOT_FOUND");
+
+    const ts = String(ride.travelStatus || "").toUpperCase();
+    if (["STARTED", "COMPLETED", "CANCELLED"].includes(ts)) {
+      return sendError(res, 409, "This ride can no longer be un-matched because it has started or finished.", "RIDE_NOT_UNMATCHABLE");
+    }
+
+    const snapshot = proposal.requestSnapshot || {};
+    const restore = {
+      from: snapshot.from ?? ride.from,
+      destination: snapshot.destination ?? ride.destination,
+      modeOfTravel: snapshot.modeOfTravel ?? ride.modeOfTravel,
+      startTime: snapshot.startTime ?? ride.startTime,
+      costPerSeat: snapshot.costPerSeat ?? ride.costPerSeat ?? null,
+      status: "OPEN",
+      travelStatus: "Waiting",
+      actualDriver: null,
+      helpProposalId: null,
+    };
+
+    await Ride.findByIdAndUpdate(ride._id, { $set: restore }, { new: true });
+
+    await HelpProposal.findByIdAndUpdate(
+      proposal._id,
+      { $set: { status: "CANCELLED", respondedAt: new Date(), confirmedRideId: null } },
+      { new: true }
+    );
+
+    const otherPartyId = isRequester ? proposal.helperId : proposal.requesterId;
+    try {
+      const notif = buildNotification({
+        type: "help_proposal_unmatched",
+        actorName: isRequester ? "The rider" : "The helper",
+      });
+      const notification = await createNotificationService({
+        userId: otherPartyId,
+        actorId: userId,
+        type: "help_proposal_unmatched",
+        ...notif,
+        data: { rideId: ride._id, proposalId: proposal._id, unmatchedBy: isRequester ? "requester" : "helper" },
+      });
+      emitNotification(String(otherPartyId), {
+        _id: notification._id,
+        type: "help_proposal_unmatched",
+        message: isRequester
+          ? "The rider released this match. Your accepted help is no longer active."
+          : "The helper released this match. Your ride request is open again.",
+        data: { rideId: ride._id, proposalId: proposal._id, unmatchedBy: isRequester ? "requester" : "helper" },
+      });
+    } catch (err) {
+      console.error("[I_CAN_HELP][API] Un-match notification failed:", err);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: isRequester
+        ? "You un-matched the helper. Your request is open again."
+        : "You withdrew your help. The rider's request is open again.",
+      data: { proposalId: proposal._id, rideId: ride._id },
+    });
+  } catch (error) {
+    errLog("unmatch:failed", { proposalId: id, message: error?.message, stack: error?.stack });
+    return sendError(res, 500, error?.message || "Unable to un-match this ride.", "UNMATCH_FAILED");
+  }
+}
+
+/* ═════════════════════════════════════════════════════════════
+   ★ CANCEL MATCHED RIDE — either party kills the whole trip.
+   Request ride -> Cancelled, proposal -> CANCELLED.
+   Blocked once the ride is Started / Completed / Cancelled.
+   ═════════════════════════════════════════════════════════════ */
+export async function cancelMatchedHelpRide(req, res) {
+  const userId = currentUserId(req);
+  const { id } = req.params;
+
+  try {
+    if (!userId) return sendError(res, 401, "Authentication is required.", "UNAUTHENTICATED");
+    if (!mongoose.isValidObjectId(id)) return sendError(res, 400, "Invalid proposal ID.", "INVALID_PROPOSAL_ID");
+
+    const proposal = await HelpProposal.findById(id);
+    if (!proposal) return sendError(res, 404, "Proposal not found.", "PROPOSAL_NOT_FOUND");
+    if (proposal.status !== "ACCEPTED") {
+      return sendError(res, 409, "Only an accepted match can be cancelled.", "NOT_MATCHED");
+    }
+
+    const isRequester = String(proposal.requesterId) === String(userId);
+    const isHelper = String(proposal.helperId) === String(userId);
+    if (!isRequester && !isHelper) {
+      return sendError(res, 403, "Only the requester or the helper can cancel this ride.", "NOT_PARTY_TO_MATCH");
+    }
+
+    const ride = await Ride.findById(proposal.confirmedRideId || proposal.requestRideId);
+    if (!ride) return sendError(res, 404, "Matched ride not found.", "RIDE_NOT_FOUND");
+
+    const ts = String(ride.travelStatus || "").toUpperCase();
+    if (["STARTED", "COMPLETED", "CANCELLED"].includes(ts)) {
+      return sendError(res, 409, "This ride can no longer be cancelled because it has started or finished.", "RIDE_NOT_CANCELLABLE");
+    }
+
+    await Ride.findByIdAndUpdate(
+      ride._id,
+      { $set: { status: "CANCELLED", travelStatus: "Cancelled", actualDriver: null } },
+      { new: true }
+    );
+
+    await HelpProposal.findByIdAndUpdate(
+      proposal._id,
+      { $set: { status: "CANCELLED", respondedAt: new Date(), confirmedRideId: null } },
+      { new: true }
+    );
+
+    const otherPartyId = isRequester ? proposal.helperId : proposal.requesterId;
+    try {
+      const notif = buildNotification({
+        type: "ride_cancelled",
+        actorName: isRequester ? "The rider" : "The helper",
+      });
+      const notification = await createNotificationService({
+        userId: otherPartyId,
+        actorId: userId,
+        type: "ride_cancelled",
+        ...notif,
+        data: { rideId: ride._id, proposalId: proposal._id, cancelledBy: isRequester ? "requester" : "helper" },
+      });
+      emitNotification(String(otherPartyId), {
+        _id: notification._id,
+        type: "ride_cancelled",
+        message: "Ride Cancelled.",
+        data: { rideId: ride._id, proposalId: proposal._id, cancelledBy: isRequester ? "requester" : "helper" },
+      });
+    } catch (err) {
+      console.error("[I_CAN_HELP][API] Cancel-matched notification failed:", err);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Ride Cancelled.",
+      data: { proposalId: proposal._id, rideId: ride._id },
+    });
+  } catch (error) {
+    errLog("cancel-matched:failed", { proposalId: id, message: error?.message, stack: error?.stack });
+    return sendError(res, 500, error?.message || "Unable to cancel this matched ride.", "CANCEL_FAILED");
+  }
+}
+
 export async function updateHelpRideStatus(req, res) {
   const helperId = currentUserId(req);
   const { rideId } = req.params;
@@ -381,19 +544,19 @@ export async function updateHelpRideStatus(req, res) {
     if (!helperId) return sendError(res, 401, "Authentication is required.", "UNAUTHENTICATED");
     if (!mongoose.isValidObjectId(rideId)) return sendError(res, 400, "Invalid ride ID.", "INVALID_RIDE_ID");
     if (!["Started", "Completed"].includes(nextStatus)) return sendError(res, 400, "travelStatus must be Started or Completed.", "INVALID_TRAVEL_STATUS");
- 
+
     const ride = await Ride.findOne({ _id: rideId, actualDriver: helperId, helpProposalId: { $ne: null } });
     if (!ride) return sendError(res, 403, "Only the assigned helper can update this accepted help ride.", "NOT_ASSIGNED_HELPER");
- 
+
     const allowed = nextStatus === "Started"
       ? ride.travelStatus === "Waiting"
       : ["Started", "Ongoing"].includes(ride.travelStatus);
     if (!allowed) return sendError(res, 409, `Cannot change ride from ${ride.travelStatus} to ${nextStatus}.`, "INVALID_STATUS_TRANSITION");
- 
+
     const update = { travelStatus: nextStatus };
     if (nextStatus === "Started") update.startedAt = new Date();
     if (nextStatus === "Completed") update.endTime = req.body?.endTime ? new Date(req.body.endTime) : new Date();
- 
+
     const updatedRide = await Ride.findOneAndUpdate(
       { _id: ride._id, actualDriver: helperId, travelStatus: ride.travelStatus },
       { $set: update },
@@ -402,7 +565,7 @@ export async function updateHelpRideStatus(req, res) {
       .populate("createdBy", "firstName lastName profileImage zipcode ratingAvg ratingCount")
       .populate("actualDriver", "firstName lastName profileImage zipcode ratingAvg ratingCount");
     if (!updatedRide) return sendError(res, 409, "Ride status changed concurrently. Refresh and try again.", "STATUS_RACE");
- 
+
     return res.status(200).json({ success: true, message: `Ride ${nextStatus.toLowerCase()} successfully.`, data: updatedRide });
   } catch (error) {
     errLog("ride-status:failed", { rideId, message: error?.message, stack: error?.stack });

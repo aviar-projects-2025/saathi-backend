@@ -13,10 +13,7 @@ import {
 import { findAnyUserTimeConflict } from "../service/bookride.js";
 import Ride from "../model/ride.js";
 import User from "../model/user.js";
-import {
-  isInUS,
-  derivePublicLocationLabel,
-} from "../utils/location.js";
+import { isInUS, derivePublicLocationLabel } from "../utils/location.js";
 
 /* ═════════════════════════════════════════════════════════════
    TC-1 helper
@@ -41,21 +38,15 @@ const sanitizeRideForViewer = (ride, viewerId, acceptedSet) => {
 
   if (isOwner || isAccepted) return ride;
 
-  const fromPublic =
-    ride.fromPublic || derivePublicLocationLabel(ride.from);
-  const destPublic =
-    ride.destinationPublic || derivePublicLocationLabel(ride.destination);
+  const fromPublic = ride.fromPublic || derivePublicLocationLabel(ride.from);
+  const destPublic = ride.destinationPublic || derivePublicLocationLabel(ride.destination);
 
   return {
     ...ride,
     from: fromPublic,
     destination: destPublic,
-    fromLocation: ride.fromLocation
-      ? { ...ride.fromLocation, address: fromPublic }
-      : null,
-    destinationLocation: ride.destinationLocation
-      ? { ...ride.destinationLocation, address: destPublic }
-      : null,
+    fromLocation: ride.fromLocation ? { ...ride.fromLocation, address: fromPublic } : null,
+    destinationLocation: ride.destinationLocation ? { ...ride.destinationLocation, address: destPublic } : null,
     exactPickup: "",
   };
 };
@@ -90,7 +81,6 @@ export const createRide = async (req, res) => {
       });
     }
 
-    /* ★ 1-hour minimum lead time */
     const startMs = new Date(req.body.startTime).getTime();
     if (Number.isFinite(startMs) && startMs - Date.now() < 60 * 60 * 1000) {
       return res.status(400).json({
@@ -99,7 +89,6 @@ export const createRide = async (req, res) => {
       });
     }
 
-    /* ★ Conflict guard — rides + Travel Buddy trips */
     if (req.body.createdBy) {
       const flexMs =
         req.body.kind === "request"
@@ -124,11 +113,8 @@ export const createRide = async (req, res) => {
 
     const ride = await createRideService({
       ...req.body,
-      fromPublic:
-        req.body.fromPublic || derivePublicLocationLabel(req.body.from || ""),
-      destinationPublic:
-        req.body.destinationPublic ||
-        derivePublicLocationLabel(req.body.destination || ""),
+      fromPublic: req.body.fromPublic || derivePublicLocationLabel(req.body.from || ""),
+      destinationPublic: req.body.destinationPublic || derivePublicLocationLabel(req.body.destination || ""),
       isUS: true,
     });
 
@@ -177,9 +163,7 @@ export const getRides = async (req, res) => {
 
     const rideIds = result.rides.map((r) => r._id);
     const acceptedSet = await acceptedRideIdsFor(userId, rideIds);
-    const data = result.rides.map((r) =>
-      sanitizeRideForViewer(r, userId, acceptedSet)
-    );
+    const data = result.rides.map((r) => sanitizeRideForViewer(r, userId, acceptedSet));
 
     return res.status(200).json({
       success: true,
@@ -217,9 +201,7 @@ export const getSingleRide = async (req, res) => {
     const { id } = req.params;
     const userId = req.user?.userId || req.user?.id;
     const ride = await getRideById(id);
-    if (!ride) {
-      return res.status(404).json({ success: false, message: "Ride not found" });
-    }
+    if (!ride) return res.status(404).json({ success: false, message: "Ride not found" });
     const acceptedSet = await acceptedRideIdsFor(userId, [ride._id]);
     const safe = sanitizeRideForViewer(ride, userId, acceptedSet);
     return res.status(200).json({ success: true, data: safe });
@@ -238,15 +220,8 @@ export const editRide = async (req, res) => {
 
     if (data.fromLocation || data.destinationLocation) {
       const [fromOk, toOk] = await Promise.all([
-        data.fromLocation
-          ? isInUS(data.fromLocation.latitude, data.fromLocation.longitude)
-          : Promise.resolve(true),
-        data.destinationLocation
-          ? isInUS(
-            data.destinationLocation.latitude,
-            data.destinationLocation.longitude
-          )
-          : Promise.resolve(true),
+        data.fromLocation ? isInUS(data.fromLocation.latitude, data.fromLocation.longitude) : Promise.resolve(true),
+        data.destinationLocation ? isInUS(data.destinationLocation.latitude, data.destinationLocation.longitude) : Promise.resolve(true),
       ]);
       if (!fromOk || !toOk) {
         return res.status(400).json({
@@ -256,7 +231,6 @@ export const editRide = async (req, res) => {
       }
     }
 
-    /* ★ Conflict guard — rides + Travel Buddy trips (exclude this ride) */
     if (data.startTime || data.duration != null) {
       const existing = await Ride.findById(id)
         .select("createdBy startTime duration kind flexibility")
@@ -288,25 +262,14 @@ export const editRide = async (req, res) => {
       }
     }
 
-    if (data.from) {
-      data.fromPublic =
-        data.fromPublic || derivePublicLocationLabel(data.from);
-    }
-    if (data.destination) {
-      data.destinationPublic =
-        data.destinationPublic || derivePublicLocationLabel(data.destination);
-    }
+    if (data.from) data.fromPublic = data.fromPublic || derivePublicLocationLabel(data.from);
+    if (data.destination) data.destinationPublic = data.destinationPublic || derivePublicLocationLabel(data.destination);
     data.isUS = true;
 
     const updatedRide = await updateRideService(id, data);
-    if (!updatedRide) {
-      return res.status(404).json({ success: false, message: "Ride not found" });
-    }
+    if (!updatedRide) return res.status(404).json({ success: false, message: "Ride not found" });
 
-    const bookedRide = await BookRide.find({
-      status: "ACCEPTED",
-      rideId: updatedRide._id,
-    });
+    const bookedRide = await BookRide.find({ status: "ACCEPTED", rideId: updatedRide._id });
 
     for (const booking of bookedRide) {
       emitNotification(booking.requestedBy, {
@@ -315,15 +278,11 @@ export const editRide = async (req, res) => {
         ride: {
           _id: updatedRide._id,
           from: updatedRide.fromPublic || updatedRide.from,
-          destination:
-            updatedRide.destinationPublic || updatedRide.destination,
+          destination: updatedRide.destinationPublic || updatedRide.destination,
           startTime: updatedRide.startTime,
           modeOfTravel: updatedRide.modeOfTravel,
         },
-        data: {
-          rideId: updatedRide._id,
-          status: updatedRide.travelStatus,
-        },
+        data: { rideId: updatedRide._id, status: updatedRide.travelStatus },
       });
     }
 
@@ -356,9 +315,26 @@ export const getUserRides = async (req, res) => {
   }
 };
 
+/* ═════════════════════════════════════════════════════════════
+   ★ CANCEL RIDE — owner kills the whole ride.
+   Blocked once travelStatus is Started/Completed/Cancelled/Expired.
+   Flips every PENDING+ACCEPTED booking to CANCELLED and notifies
+   each affected passenger "Ride Cancelled."
+   ═════════════════════════════════════════════════════════════ */
 export const cancelRide = async (req, res) => {
   try {
     const { id } = req.params;
+
+    const ride = await Ride.findById(id);
+    if (!ride) return res.status(404).json({ success: false, message: "Ride not found" });
+
+    const ts = String(ride.travelStatus || "").toUpperCase();
+    if (["STARTED", "COMPLETED", "CANCELLED", "EXPIRED"].includes(ts)) {
+      return res.status(409).json({
+        success: false,
+        message: "This ride can no longer be cancelled because it has already started or finished.",
+      });
+    }
 
     const updatedRide = await Ride.findByIdAndUpdate(
       id,
@@ -366,46 +342,55 @@ export const cancelRide = async (req, res) => {
       { new: true }
     );
 
-    if (!updatedRide) {
-      return res.status(404).json({ success: false, message: "Ride not found" });
-    }
+    const affectedBookings = await BookRide.find({
+      rideId: id,
+      status: { $in: ["PENDING", "ACCEPTED", "APPROVED"] },
+    });
 
-    const ReqLists = await BookRide.find({ status: "ACCEPTED", rideId: id });
+    if (affectedBookings.length > 0) {
+      await BookRide.updateMany(
+        { rideId: id, status: { $in: ["PENDING", "ACCEPTED", "APPROVED"] } },
+        { $set: { status: "CANCELLED" } }
+      );
 
-    for (const Req of ReqLists) {
-      const notifictioncreated = await createNotificationService({
-        userId: Req.requestedBy,
-        actorId: updatedRide.createdBy,
-        type: "request_cancelled",
-        message: "Your ride cancelled",
-        data: {
-          rideId: updatedRide._id,
-          status: updatedRide.travelStatus,
-          requestId: Req._id,
-          from: updatedRide.fromPublic || updatedRide.from,
-          destination:
-            updatedRide.destinationPublic || updatedRide.destination,
-        },
-      });
+      for (const booking of affectedBookings) {
+        try {
+          const notif = await createNotificationService({
+            userId: booking.requestedBy,
+            actorId: updatedRide.createdBy,
+            type: "ride_cancelled",
+            message: "Ride Cancelled.",
+            category: "Ride Cancelled",
+            data: {
+              rideId: updatedRide._id,
+              status: updatedRide.travelStatus,
+              requestId: booking._id,
+              from: updatedRide.fromPublic || updatedRide.from,
+              destination: updatedRide.destinationPublic || updatedRide.destination,
+            },
+          });
 
-      emitNotification(Req.requestedBy, {
-        type: "ride_cancelled",
-        message: "Your ride cancelled",
-        category: "Ride Cancelled",
-        ride: {
-          _id: updatedRide._id,
-          from: updatedRide.fromPublic || updatedRide.from,
-          destination:
-            updatedRide.destinationPublic || updatedRide.destination,
-          startTime: updatedRide.startTime,
-          modeOfTravel: updatedRide.modeOfTravel,
-        },
-        data: {
-          _id: notifictioncreated._id,
-          rideId: updatedRide._id,
-          status: updatedRide.travelStatus,
-        },
-      });
+          emitNotification(String(booking.requestedBy), {
+            type: "ride_cancelled",
+            message: "Ride Cancelled.",
+            category: "Ride Cancelled",
+            ride: {
+              _id: updatedRide._id,
+              from: updatedRide.fromPublic || updatedRide.from,
+              destination: updatedRide.destinationPublic || updatedRide.destination,
+              startTime: updatedRide.startTime,
+              modeOfTravel: updatedRide.modeOfTravel,
+            },
+            data: {
+              _id: notif._id,
+              rideId: updatedRide._id,
+              status: updatedRide.travelStatus,
+            },
+          });
+        } catch (err) {
+          console.error("[CANCEL_RIDE][NOTIFY_FAILED]", booking._id, err?.message);
+        }
+      }
     }
 
     return res.status(200).json({ success: true, message: "Ride Cancelled" });
