@@ -10,6 +10,7 @@ import {
   getRideById,
   updateRideService,
 } from "../service/ride.js";
+import { findAnyUserTimeConflict } from "../service/bookride.js";
 import Ride from "../model/ride.js";
 import User from "../model/user.js";
 import {
@@ -18,8 +19,7 @@ import {
 } from "../utils/location.js";
 
 /* ═════════════════════════════════════════════════════════════
-   TC-1 helper — strip street address from responses when the
-   viewer isn't the owner or an accepted passenger.
+   TC-1 helper
    ═════════════════════════════════════════════════════════════ */
 const acceptedRideIdsFor = async (viewerId, rideIds) => {
   if (!viewerId || !rideIds?.length) return new Set();
@@ -67,7 +67,6 @@ export const createRide = async (req, res) => {
   try {
     const { fromLocation, destinationLocation } = req.body;
 
-    // ★ TC-4 — require coordinates
     if (
       fromLocation?.latitude == null ||
       fromLocation?.longitude == null ||
@@ -80,7 +79,6 @@ export const createRide = async (req, res) => {
       });
     }
 
-    // ★ TC-4 — geo-fence both endpoints via geocoder
     const [fromOk, toOk] = await Promise.all([
       isInUS(fromLocation.latitude, fromLocation.longitude),
       isInUS(destinationLocation.latitude, destinationLocation.longitude),
@@ -92,7 +90,38 @@ export const createRide = async (req, res) => {
       });
     }
 
-    // ★ TC-1 — persist public labels + isUS flag
+    /* ★ 1-hour minimum lead time */
+    const startMs = new Date(req.body.startTime).getTime();
+    if (Number.isFinite(startMs) && startMs - Date.now() < 60 * 60 * 1000) {
+      return res.status(400).json({
+        success: false,
+        message: "Ride start time must be at least 1 hour from now.",
+      });
+    }
+
+    /* ★ Conflict guard — rides + Travel Buddy trips */
+    if (req.body.createdBy) {
+      const flexMs =
+        req.body.kind === "request"
+          ? ({
+            "± 15 min": 15 * 60 * 1000,
+            "± 30 min": 30 * 60 * 1000,
+            "± 1 hour": 60 * 60 * 1000,
+            "± 2 hours": 120 * 60 * 1000,
+          }[req.body.flexibility] ?? 0)
+          : 0;
+
+      const conflict = await findAnyUserTimeConflict({
+        userId: req.body.createdBy,
+        proposedStartMs: startMs,
+        proposedDurationMin: req.body.duration ?? 60,
+        proposedFlexMs: flexMs,
+      });
+      if (conflict) {
+        return res.status(409).json({ success: false, message: conflict });
+      }
+    }
+
     const ride = await createRideService({
       ...req.body,
       fromPublic:
@@ -146,7 +175,6 @@ export const getRides = async (req, res) => {
       limit: req.query.limit || 10,
     });
 
-    // ★ TC-1 — sanitize for non-owner / non-accepted viewers
     const rideIds = result.rides.map((r) => r._id);
     const acceptedSet = await acceptedRideIdsFor(userId, rideIds);
     const data = result.rides.map((r) =>
@@ -192,7 +220,6 @@ export const getSingleRide = async (req, res) => {
     if (!ride) {
       return res.status(404).json({ success: false, message: "Ride not found" });
     }
-    // ★ TC-1 — same sanitize guard on single-ride read
     const acceptedSet = await acceptedRideIdsFor(userId, [ride._id]);
     const safe = sanitizeRideForViewer(ride, userId, acceptedSet);
     return res.status(200).json({ success: true, data: safe });
@@ -209,7 +236,6 @@ export const editRide = async (req, res) => {
     const { id } = req.params;
     const data = { ...req.body };
 
-    // ★ TC-4 — if either endpoint is supplied, verify it's US
     if (data.fromLocation || data.destinationLocation) {
       const [fromOk, toOk] = await Promise.all([
         data.fromLocation
@@ -217,9 +243,9 @@ export const editRide = async (req, res) => {
           : Promise.resolve(true),
         data.destinationLocation
           ? isInUS(
-              data.destinationLocation.latitude,
-              data.destinationLocation.longitude
-            )
+            data.destinationLocation.latitude,
+            data.destinationLocation.longitude
+          )
           : Promise.resolve(true),
       ]);
       if (!fromOk || !toOk) {
@@ -230,7 +256,38 @@ export const editRide = async (req, res) => {
       }
     }
 
-    // ★ TC-1 — refresh public labels when address changes
+    /* ★ Conflict guard — rides + Travel Buddy trips (exclude this ride) */
+    if (data.startTime || data.duration != null) {
+      const existing = await Ride.findById(id)
+        .select("createdBy startTime duration kind flexibility")
+        .lean();
+
+      if (existing) {
+        const startMs = new Date(data.startTime || existing.startTime).getTime();
+        const durationMin = data.duration ?? existing.duration ?? 60;
+        const flexMs =
+          (data.kind || existing.kind) === "request"
+            ? ({
+              "± 15 min": 15 * 60 * 1000,
+              "± 30 min": 30 * 60 * 1000,
+              "± 1 hour": 60 * 60 * 1000,
+              "± 2 hours": 120 * 60 * 1000,
+            }[data.flexibility || existing.flexibility] ?? 0)
+            : 0;
+
+        const conflict = await findAnyUserTimeConflict({
+          userId: existing.createdBy,
+          proposedStartMs: startMs,
+          proposedDurationMin: durationMin,
+          proposedFlexMs: flexMs,
+          excludeRideId: id,
+        });
+        if (conflict) {
+          return res.status(409).json({ success: false, message: conflict });
+        }
+      }
+    }
+
     if (data.from) {
       data.fromPublic =
         data.fromPublic || derivePublicLocationLabel(data.from);
@@ -305,7 +362,7 @@ export const cancelRide = async (req, res) => {
 
     const updatedRide = await Ride.findByIdAndUpdate(
       id,
-      { travelStatus: "Cancelled", status: "CANCELLED" }, // ★ TC-19 both fields
+      { travelStatus: "Cancelled", status: "CANCELLED" },
       { new: true }
     );
 

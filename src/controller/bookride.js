@@ -5,6 +5,7 @@ import {
   getBookRideService,
   getSentRequestsService,
   statusBookRide,
+  findAnyUserTimeConflict,   // ★ combined helper (rides + Travel Buddy trips)
 } from "../service/bookride.js";
 import { emitNotification, getIO } from "../../socket.js";
 
@@ -15,30 +16,48 @@ import {
   createNotificationService,
 } from "../service/notification.js";
 
+/* ═════════════════════════════════════════════════════════════
+   REQUEST RIDE
+   ═════════════════════════════════════════════════════════════ */
 const requestRide = async (req, res) => {
   try {
     const { rideId } = req.params;
     const data = req.body;
 
     const ride = await Ride.findById(rideId).select(
-      "totalSeats createdBy modeOfTravel from destination"
+      "totalSeats createdBy modeOfTravel from destination startTime duration availableSeats"
     );
     if (!ride) {
       return res
         .status(404)
         .json({ success: false, message: "Ride not found" });
     }
-    console.log(
-      "Ride createdBy:",
-      ride.createdBy.toString(),
-      "Requested by:",
-      data.requestedBy.toString()
-    );
     if (ride.createdBy.toString() === data.requestedBy.toString()) {
       return res.status(400).json({
         success: false,
         message: "You cannot request your own ride",
       });
+    }
+
+    /* 1-hour minimum lead time */
+    const rideStartMs = new Date(ride.startTime).getTime();
+    if (Number.isFinite(rideStartMs) && rideStartMs - Date.now() < 60 * 60 * 1000) {
+      return res.status(400).json({
+        success: false,
+        message: "This ride departs in less than 1 hour — requests are closed.",
+      });
+    }
+
+    /* Conflict guard — rides + Travel Buddy trips (exclude the ride being requested) */
+    const conflict = await findAnyUserTimeConflict({
+      userId: data.requestedBy,
+      proposedStartMs: rideStartMs,
+      proposedDurationMin: ride.duration || 60,
+      proposedFlexMs: 0,
+      excludeRideId: rideId,
+    });
+    if (conflict) {
+      return res.status(409).json({ success: false, message: conflict });
     }
 
     const userRequests = await Bookride.find({
@@ -90,10 +109,7 @@ const requestRide = async (req, res) => {
 
     const actorName = data.firstName;
 
-    const notif = buildNotification({
-      type: "new_request",
-      actorName,
-    });
+    const notif = buildNotification({ type: "new_request", actorName });
 
     const notifictioncreated = await createNotificationService({
       userId: ride.createdBy,
@@ -130,10 +146,7 @@ const requestRide = async (req, res) => {
       data: bookingData,
     });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
@@ -141,37 +154,24 @@ const getBookride = async (req, res) => {
   try {
     const { userId } = req.params;
     const { type } = req.query;
-
     const rides = await getBookRideService(userId, type);
-
     res.status(200).json({
       success: true,
       totalRides: rides.length,
       data: rides,
     });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
 const getBookrideSend = async (req, res) => {
   try {
     const { userId } = req.params;
-
     const requests = await getSentRequestsService(userId);
-
-    res.status(200).json({
-      success: true,
-      data: requests,
-    });
+    res.status(200).json({ success: true, data: requests });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
@@ -180,17 +180,9 @@ const statusBookride = async (req, res) => {
     const { requestId } = req.params;
     const { type: statusType } = req.query;
 
-    // ★ NEW: scope lets the caller reject ONLY pending or ONLY approved seats.
-    //   - scope=pending  → only pending seats are rejected (approved stay intact)
-    //   - scope=approved → only approved seats are rejected (pending stay intact)
-    //   - scope=all      → legacy behaviour: reject both pending + approved
-    // Default is "all" to preserve backward compatibility for any caller that
-    // doesn't send a scope.
     const scope = String(
       req.query.scope || req.body?.scope || "all"
     ).toLowerCase();
-
-    console.log("statusType", statusType, "| scope:", scope);
 
     if (!["Approve", "Reject", "Cancel"].includes(statusType)) {
       return res.status(400).json({
@@ -250,9 +242,6 @@ const statusBookride = async (req, res) => {
 
     const hasPendingSeats = currentPendingSeats > 0;
 
-    // ──────────────────────────────────────────────────
-    // APPROVE — unchanged
-    // ──────────────────────────────────────────────────
     if (statusType === "Approve") {
       if (ride.availableSeats === 0) {
         const pendingRequests = await Bookride.find({
@@ -272,7 +261,6 @@ const statusBookride = async (req, res) => {
 
         for (const pendingReq of pendingRequests) {
           const notif = buildNotification({ type: "request_rejected" });
-
           await createNotificationService({
             userId: pendingReq.requestedBy,
             actorId: pendingReq.rideOwner,
@@ -283,7 +271,6 @@ const statusBookride = async (req, res) => {
               requestId: pendingReq._id,
             },
           });
-
           emitNotification(pendingReq.requestedBy.toString(), {
             type: "request_rejected",
             message: notif.message,
@@ -336,16 +323,12 @@ const statusBookride = async (req, res) => {
       const canRejectPending = currentPendingSeats > 0;
       const canRejectApproved = currentApprovedSeats > 0;
 
-      // Which pools are we actually rejecting in this call?
       let rejectPending = false;
       let rejectApproved = false;
 
-      if (scope === "pending") {
-        rejectPending = true;
-      } else if (scope === "approved") {
-        rejectApproved = true;
-      } else {
-        // "all"
+      if (scope === "pending") rejectPending = true;
+      else if (scope === "approved") rejectApproved = true;
+      else {
         rejectPending = canRejectPending;
         rejectApproved = canRejectApproved;
       }
@@ -366,7 +349,6 @@ const statusBookride = async (req, res) => {
         });
       }
 
-      // Apply the partial/full rejection on the request document.
       if (rejectPending) {
         bookingRequest.pendingReqSeats = 0;
         bookingRequest.pendingMembers = [];
@@ -378,28 +360,18 @@ const statusBookride = async (req, res) => {
 
       bookingRequest.rejectedSeats = currentRejectedSeats + seatsToReject;
 
-      // Only approved seats were ever deducted from ride.availableSeats,
-      // so only those get refunded.
       if (rejectApproved && currentApprovedSeats > 0) {
         ride.availableSeats =
           Number(ride.availableSeats || 0) + currentApprovedSeats;
       }
       ride.rejectedSeats = Number(ride.rejectedSeats || 0) + seatsToReject;
 
-      // Decide the new request status based on what's left.
       const remainingPending = Number(bookingRequest.pendingReqSeats || 0);
       const remainingApproved = Number(bookingRequest.approvedSeats || 0);
 
-      if (remainingApproved > 0) {
-        // Partial reject of pending only — request is still approved.
-        bookingRequest.status = "ACCEPTED";
-      } else if (remainingPending > 0) {
-        // Partial reject of approved only — pending still waiting.
-        bookingRequest.status = "PENDING";
-      } else {
-        // Nothing left → fully rejected.
-        bookingRequest.status = "REJECTED";
-      }
+      if (remainingApproved > 0) bookingRequest.status = "ACCEPTED";
+      else if (remainingPending > 0) bookingRequest.status = "PENDING";
+      else bookingRequest.status = "REJECTED";
 
       bookingRequest.seatsRequested = Math.max(
         remainingApproved + remainingPending,
@@ -413,10 +385,6 @@ const statusBookride = async (req, res) => {
       await bookingRequest.save();
       await ride.save();
     }
-
-    // ──────────────────────────────────────────────────
-    // CANCEL — releases ALL seats (approved + pending)
-    // ──────────────────────────────────────────────────
     else if (statusType === "Cancel") {
       const seatsToCancel = currentPendingSeats + currentApprovedSeats;
 
@@ -447,9 +415,6 @@ const statusBookride = async (req, res) => {
       await ride.save();
     }
 
-    // ──────────────────────────────────────────────────
-    // Summary + notifications
-    // ──────────────────────────────────────────────────
     const summary = await Bookride.aggregate([
       {
         $match: {
@@ -535,9 +500,30 @@ const editBookride = async (req, res) => {
     const { id } = req.params;
     const updates = req.body;
 
-    const updatedRide = await editBookRideService(id, updates);
+    const existingBooking = await Bookride.findById(id)
+      .select("rideId requestedBy")
+      .lean();
 
-    console.log(updatedRide, "updatedRide");
+    if (existingBooking?.rideId) {
+      const ride = await Ride.findById(existingBooking.rideId)
+        .select("startTime duration")
+        .lean();
+
+      if (ride) {
+        const conflict = await findAnyUserTimeConflict({
+          userId: existingBooking.requestedBy,
+          proposedStartMs: new Date(ride.startTime).getTime(),
+          proposedDurationMin: ride.duration || 60,
+          proposedFlexMs: 0,
+          excludeRideId: ride._id,
+        });
+        if (conflict) {
+          return res.status(409).json({ success: false, message: conflict });
+        }
+      }
+    }
+
+    const updatedRide = await editBookRideService(id, updates);
 
     const notif = buildNotification({
       type: "ride_request_update",
@@ -571,22 +557,15 @@ const editBookride = async (req, res) => {
       },
     });
 
-    res.status(200).json({
-      success: true,
-      data: updatedRide,
-    });
+    res.status(200).json({ success: true, data: updatedRide });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
 const deleteBookride = async (req, res) => {
   try {
     const { requestId } = req.params;
-
     const ride = await deleteBookRideService(requestId);
     if (!ride) {
       return res.status(404).json({
@@ -594,17 +573,13 @@ const deleteBookride = async (req, res) => {
         message: "Ride request not found",
       });
     }
-
     res.status(200).json({
       success: true,
       message: "Ride request deleted successfully",
       data: ride,
     });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 

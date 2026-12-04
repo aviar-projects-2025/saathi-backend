@@ -1,10 +1,217 @@
 import mongoose from "mongoose";
 import BookRide from "../model/bookride.js";
 import Ride from "../model/ride.js";
+import TravelBuddy from "../model/travelBuddy.js";
 import { getProfileImageSignedUrl } from "../controller/s3Controller.js";
 
+/* ═════════════════════════════════════════════════════════════
+   ★ CONFLICT HELPER — shared by controller/ride.js and
+   controller/bookride.js. Prevents creating/requesting/editing
+   any trip that overlaps an active (incl. Started) ride.
+   ═════════════════════════════════════════════════════════════ */
+export const FLEX_TO_MS = {
+  "± 15 min": 15 * 60 * 1000,
+  "± 30 min": 30 * 60 * 1000,
+  "± 1 hour": 60 * 60 * 1000,
+  "± 2 hours": 120 * 60 * 1000,
+};
+
+export const findUserTimeConflict = async ({
+  userId,
+  proposedStartMs,
+  proposedDurationMin,
+  proposedFlexMs = 0,
+  excludeRideId = null,
+}) => {
+  if (!userId || !Number.isFinite(proposedStartMs)) return null;
+
+  const proposedStart = proposedStartMs - proposedFlexMs;
+  const proposedEnd =
+    proposedStartMs + (proposedDurationMin || 60) * 60 * 1000 + proposedFlexMs;
+
+  const bookedRideIds = await BookRide.find({
+    requestedBy: userId,
+    status: "ACCEPTED",
+  }).distinct("rideId");
+
+  const query = {
+    $or: [
+      { createdBy: userId },
+      { actualDriver: userId },
+      ...(bookedRideIds.length ? [{ _id: { $in: bookedRideIds } }] : []),
+    ],
+    travelStatus: { $nin: ["Cancelled", "Completed", "Expired"] },
+    startTime: { $ne: null },
+  };
+  if (excludeRideId) query._id = { $ne: excludeRideId };
+
+  const activeRides = await Ride.find(query)
+    .select("from destination startTime duration kind flexibility travelStatus")
+    .lean();
+
+  for (const other of activeRides) {
+    const exStart = new Date(other.startTime).getTime();
+    if (!Number.isFinite(exStart)) continue;
+
+    const exFlex =
+      other.kind === "request" ? (FLEX_TO_MS[other.flexibility] ?? 0) : 0;
+    const exEnd = exStart + (other.duration || 60) * 60 * 1000;
+
+    const exStartWindow = exStart - exFlex;
+    const exEndWindow = exEnd + exFlex;
+
+    if (proposedStart < exEndWindow && proposedEnd > exStartWindow) {
+      const fmt = (ts) =>
+        new Date(ts).toLocaleString("en-US", {
+          month: "short",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+      return `This trip overlaps with your existing ${
+        other.kind === "request" ? "ride request" : "ride"
+      } from ${other.from} → ${other.destination} on ${fmt(
+        exStart
+      )}. Please choose a different time.`;
+    }
+  }
+  return null;
+};
+
+/* ═════════════════════════════════════════════════════════════
+   ★ COMBINED HELPER — checks rides AND Travel Buddy trips.
+   Used by createRide, editRide, requestRide, editBookride.
+
+   Travel Buddy window = first segment departure → last segment
+   arrival. Only COMPANION trips (role: "companion") with
+   isRequestSubmission: false and status in { OPEN, MATCHED }
+   count as the user's own travel. Parent-role trips are inert
+   and never block anything.
+   ═════════════════════════════════════════════════════════════ */
+const getTravelBuddyWindow = (trip) => {
+  const flights = Array.isArray(trip?.flights) ? trip.flights : [];
+  if (!flights.length) return null;
+
+  const first = flights[0];
+  const last = flights[flights.length - 1];
+  const start = new Date(first?.departureTime).getTime();
+  const end = new Date(last?.arrivalTime).getTime();
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  return { start, end, from: first?.fromCode || "?", to: last?.toCode || "?" };
+};
+
+const formatConflictWindow = (ts) =>
+  new Date(ts).toLocaleString("en-US", {
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+export const findAnyUserTimeConflict = async ({
+  userId,
+  proposedStartMs,
+  proposedDurationMin,
+  proposedFlexMs = 0,
+  excludeRideId = null,
+  excludeTripId = null,
+}) => {
+  if (!userId || !Number.isFinite(proposedStartMs)) return null;
+
+  /* 1) Ride-vs-ride (existing helper, unchanged) */
+  const rideConflict = await findUserTimeConflict({
+    userId,
+    proposedStartMs,
+    proposedDurationMin,
+    proposedFlexMs,
+    excludeRideId,
+  });
+  if (rideConflict) return rideConflict;
+
+  const proposedStart = proposedStartMs - proposedFlexMs;
+  const proposedEnd =
+    proposedStartMs + (proposedDurationMin || 60) * 60 * 1000 + proposedFlexMs;
+
+  /* 2) Proposed window vs user's active COMPANION Travel Buddy trips */
+  const tripQuery = {
+    createdBy: userId,
+    role: "companion",
+    status: { $in: ["OPEN", "MATCHED"] },
+    isRequestSubmission: false,
+  };
+  if (excludeTripId) tripQuery._id = { $ne: excludeTripId };
+
+  const activeTrips = await TravelBuddy.find(tripQuery)
+    .select("flights status role")
+    .lean();
+
+  for (const trip of activeTrips) {
+    const win = getTravelBuddyWindow(trip);
+    if (!win) continue;
+    if (proposedStart < win.end && proposedEnd > win.start) {
+      return `This overlaps with your Travel Buddy trip from ${win.from} → ${win.to} on ${formatConflictWindow(win.start)}. Please choose a different time.`;
+    }
+  }
+
+  return null;
+};
+
+/* ═════════════════════════════════════════════════════════════
+   ★ REVERSE DIRECTION — used by Travel Buddy create/update to
+   check the new trip window against the user's active rides
+   and other active COMPANION Travel Buddy trips.
+
+   NOTE: callers MUST skip this function entirely when the trip
+   being written has role === "parent". Parent trips are inert
+   and are never blocked by rides or other trips.
+   ═════════════════════════════════════════════════════════════ */
+export const findAnyUserTripConflict = async ({
+  userId,
+  proposedStartMs,
+  proposedEndMs,
+  excludeTripId = null,
+}) => {
+  if (!userId || !Number.isFinite(proposedStartMs) || !Number.isFinite(proposedEndMs)) {
+    return null;
+  }
+  if (proposedEndMs <= proposedStartMs) return null;
+
+  /* 1) Trip window vs user's active rides (incl. Started, incl. booked-as-passenger) */
+  const rideConflict = await findUserTimeConflict({
+    userId,
+    proposedStartMs,
+    proposedDurationMin: Math.max(1, Math.round((proposedEndMs - proposedStartMs) / 60000)),
+    proposedFlexMs: 0,
+  });
+  if (rideConflict) return rideConflict;
+
+  /* 2) Trip window vs user's other active COMPANION Travel Buddy trips */
+  const tripQuery = {
+    createdBy: userId,
+    role: "companion",
+    status: { $in: ["OPEN", "MATCHED"] },
+    isRequestSubmission: false,
+  };
+  if (excludeTripId) tripQuery._id = { $ne: excludeTripId };
+
+  const otherTrips = await TravelBuddy.find(tripQuery)
+    .select("flights status role")
+    .lean();
+
+  for (const other of otherTrips) {
+    const win = getTravelBuddyWindow(other);
+    if (!win) continue;
+    if (proposedStartMs < win.end && proposedEndMs > win.start) {
+      return `This trip overlaps with your existing Travel Buddy trip from ${win.from} → ${win.to} on ${formatConflictWindow(win.start)}. Please choose different flights.`;
+    }
+  }
+
+  return null;
+};
+
 /* ─────────────────────────────────────────────────────────────
-   Signed-URL helper for user objects
+   Signed-URL helpers
    ───────────────────────────────────────────────────────────── */
 const addProfileImageUrl = async (user) => {
   if (!user || typeof user !== "object") return user;
@@ -27,7 +234,6 @@ const addProfileImageUrl = async (user) => {
   }
 };
 
-/* Sign every user ref inside a single booking */
 const addBookRideImageUrls = async (booking) => {
   if (!booking) return booking;
 
@@ -63,21 +269,15 @@ const createBookRideService = async (data) => {
 };
 
 /* ─────────────────────────────────────────────────────────────
-   Sent requests (fully populated + signed)
+   Sent requests
    ───────────────────────────────────────────────────────────── */
 const getSentRequestsService = async (userId) => {
   const bookings = await BookRide.find({ requestedBy: userId })
     .populate({
       path: "rideId",
       populate: [
-        {
-          path: "createdBy",
-          select: "firstName lastName email profileImage",
-        },
-        {
-          path: "actualDriver",
-          select: "firstName lastName profileImage zipcode language",
-        },
+        { path: "createdBy", select: "firstName lastName email profileImage" },
+        { path: "actualDriver", select: "firstName lastName profileImage zipcode language" },
       ],
     })
     .populate("requestedBy", "firstName lastName email profileImage")
@@ -127,14 +327,8 @@ const editBookRideService = async (requestId, updates) => {
     .populate({
       path: "rideId",
       populate: [
-        {
-          path: "createdBy",
-          select: "firstName lastName email profileImage",
-        },
-        {
-          path: "actualDriver",
-          select: "firstName lastName profileImage zipcode language",
-        },
+        { path: "createdBy", select: "firstName lastName email profileImage" },
+        { path: "actualDriver", select: "firstName lastName profileImage zipcode language" },
       ],
     })
     .lean();
@@ -143,7 +337,7 @@ const editBookRideService = async (requestId, updates) => {
 };
 
 /* ─────────────────────────────────────────────────────────────
-   Get list — ★ both branches now populate + sign
+   Get list
    ───────────────────────────────────────────────────────────── */
 const getBookRideService = async (userId, type) => {
   if (type === "requested") {
@@ -151,14 +345,8 @@ const getBookRideService = async (userId, type) => {
       .populate({
         path: "rideId",
         populate: [
-          {
-            path: "createdBy",
-            select: "firstName lastName email profileImage",
-          },
-          {
-            path: "actualDriver",
-            select: "firstName lastName profileImage zipcode language",
-          },
+          { path: "createdBy", select: "firstName lastName email profileImage" },
+          { path: "actualDriver", select: "firstName lastName profileImage zipcode language" },
         ],
       })
       .populate("requestedBy", "firstName lastName email profileImage")
@@ -173,14 +361,8 @@ const getBookRideService = async (userId, type) => {
       .populate({
         path: "rideId",
         populate: [
-          {
-            path: "createdBy",
-            select: "firstName lastName email profileImage",
-          },
-          {
-            path: "actualDriver",
-            select: "firstName lastName profileImage zipcode language",
-          },
+          { path: "createdBy", select: "firstName lastName email profileImage" },
+          { path: "actualDriver", select: "firstName lastName profileImage zipcode language" },
         ],
       })
       .populate("requestedBy", "firstName lastName profileImage")
@@ -194,7 +376,7 @@ const getBookRideService = async (userId, type) => {
 };
 
 /* ─────────────────────────────────────────────────────────────
-   Status update (unchanged — no images in return)
+   Legacy status service
    ───────────────────────────────────────────────────────────── */
 const statusBookRide = async (requestId, type) => {
   const session = await mongoose.startSession();
@@ -272,9 +454,6 @@ const statusBookRide = async (requestId, type) => {
   }
 };
 
-/* ─────────────────────────────────────────────────────────────
-   Helpers
-   ───────────────────────────────────────────────────────────── */
 const statusBookRideService = async (requestId, statusType) => {
   const bookingRequest = await BookRide.findById(requestId);
   if (!bookingRequest) throw new Error("Request not found");
@@ -295,6 +474,58 @@ const deleteBookRideService = async (id) => {
   return await BookRide.findByIdAndDelete(id);
 };
 
+/* ─────────────────────────────────────────────────────────────
+   Auto-reject pending seats when a ride starts
+   ───────────────────────────────────────────────────────────── */
+const autoRejectPendingOnStart = async (rideId) => {
+  if (!rideId) return { affected: [], modifiedCount: 0 };
+
+  const affectedBefore = await BookRide.find({
+    rideId,
+    pendingReqSeats: { $gt: 0 },
+    status: { $nin: ["CANCELLED", "REJECTED"] },
+  })
+    .populate("requestedBy", "_id firstName lastName")
+    .populate("rideId", "_id from destination createdBy")
+    .lean();
+
+  if (affectedBefore.length === 0) {
+    return { affected: [], modifiedCount: 0 };
+  }
+
+  const result = await BookRide.updateMany(
+    {
+      rideId,
+      pendingReqSeats: { $gt: 0 },
+      status: { $nin: ["CANCELLED", "REJECTED"] },
+    },
+    [
+      {
+        $set: {
+          rejectedSeats: {
+            $add: [{ $ifNull: ["$rejectedSeats", 0] }, "$pendingReqSeats"],
+          },
+          pendingReqSeats: 0,
+          pendingMembers: [],
+          status: {
+            $cond: [
+              { $gt: [{ $ifNull: ["$approvedSeats", 0] }, 0] },
+              "ACCEPTED",
+              "REJECTED",
+            ],
+          },
+        },
+      },
+    ],
+    { updatePipeline: true }
+  );
+
+  return {
+    affected: affectedBefore,
+    modifiedCount: result.modifiedCount || 0,
+  };
+};
+
 export {
   createBookRideService,
   editBookRideService,
@@ -304,5 +535,6 @@ export {
   getSentRequestsService,
   deleteBookRideService,
   statusBookRide,
-  addBookRideImageUrls, // ← export so the controller can use it after status updates
+  addBookRideImageUrls,
+  autoRejectPendingOnStart,
 };

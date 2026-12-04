@@ -5,6 +5,7 @@ import Ride from "../model/ride.js";
 import User from "../model/user.js";
 import { getProfileImageSignedUrl } from "../controller/s3Controller.js";
 import { derivePublicLocationLabel } from "../utils/location.js";
+import { autoRejectPendingOnStart } from "./bookride.js";   // ★ NEW
 
 export const createRideService = async (data) => {
   return await Ride.create(data);
@@ -80,7 +81,7 @@ const getMyRidesCategory = async ({ category, userObjectId, pageNumber, limitNum
         $and: [
           { createdBy: userObjectId },
           nonHelpRequestFilter,
-          { travelStatus: { $nin: ["Expired"] } }, // ★ TC-19
+          { travelStatus: { $nin: ["Expired"] } },
         ],
       },
       pageNumber,
@@ -122,7 +123,7 @@ const getMyRidesCategory = async ({ category, userObjectId, pageNumber, limitNum
           nonHelpRequestFilter,
           participantFilter,
           { startTime: { $gt: now } },
-          { travelStatus: { $nin: ["Completed", "Cancelled", "Expired"] } }, // ★ TC-19
+          { travelStatus: { $nin: ["Completed", "Cancelled", "Expired"] } },
         ],
       },
       pageNumber,
@@ -139,9 +140,9 @@ const getMyRidesCategory = async ({ category, userObjectId, pageNumber, limitNum
           nonHelpRequestFilter,
           {
             $or: [
-              { createdBy: userObjectId, travelStatus: { $in: ["Completed", "Cancelled", "Expired"] } },   // ★ TC-19
-              { actualDriver: userObjectId, travelStatus: { $in: ["Completed", "Cancelled", "Expired"] } },// ★ TC-19
-              { _id: { $in: acceptedRideIds }, travelStatus: { $in: ["Completed", "Cancelled", "Expired"] } }, // ★ TC-19
+              { createdBy: userObjectId, travelStatus: { $in: ["Completed", "Cancelled", "Expired"] } },
+              { actualDriver: userObjectId, travelStatus: { $in: ["Completed", "Cancelled", "Expired"] } },
+              { _id: { $in: acceptedRideIds }, travelStatus: { $in: ["Completed", "Cancelled", "Expired"] } },
               { _id: { $in: endedRequestRideIds } },
             ],
           },
@@ -194,7 +195,7 @@ export const getAllRideService = async ({
   conditions.push({ status: { $nin: ["EXPIRED", "COMPLETED", "CANCELLED", "CLOSED"] } });
   conditions.push({ travelStatus: { $ne: "Cancelled" } });
   conditions.push({ travelStatus: { $ne: "Expired" } });
-  conditions.push({ isUS: true }); // ★ TC-4: only US rides in the feed
+  conditions.push({ isUS: true });
 
   if (searchFrom?.trim()) {
     const value = searchFrom.trim();
@@ -413,6 +414,30 @@ export const updateRideService = async (id, data) => {
     await User.findByIdAndUpdate(updatedRide.createdBy, {
       $inc: { completedRideCount: 1 },
     });
+  }
+
+  /* ──────────────────────────────────────────────────────────
+     ★ NEW: when a ride transitions to "Started", auto-reject
+     any pending seats that were never approved before the
+     ride began. Approved seats stay intact.
+     Runs on BOTH ride kinds — offer rides started by the owner
+     and matched request rides started by the helper-driver.
+     ────────────────────────────────────────────────────────── */
+  if (
+    updatedRide?.travelStatus === "Started" &&
+    existingRide?.travelStatus !== "Started"
+  ) {
+    try {
+      await autoRejectPendingOnStart(updatedRide._id);
+    } catch (autoRejectErr) {
+      // Never fail the start transition because of the cleanup —
+      // log so you can replay it manually if it ever fails.
+      console.error(
+        "[RIDE_START][AUTO_REJECT_FAILED]",
+        updatedRide._id,
+        autoRejectErr.message
+      );
+    }
   }
 
   return updatedRide;

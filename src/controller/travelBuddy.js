@@ -5,6 +5,7 @@ import TravelBuddyRequest from "../model/travelBuddyRequest.js";
 import { createNotificationService } from "../service/notification.js";
 import { emitNotification } from "../../socket.js";
 import { getProfileImageSignedUrl } from "./s3Controller.js";
+import { findAnyUserTripConflict } from "../service/bookride.js";
 
 const getUserId = (req) =>
   req.user?._id || req.user?.id || req.user?.userId || req.userId;
@@ -47,6 +48,16 @@ const autoCompleteExpiredTrips = async (userId) => {
   }
 };
 
+/* ★ Travel Buddy window helper — same logic as service/bookride.js */
+const getTripWindowMs = (flights) => {
+  const arr = Array.isArray(flights) ? flights : [];
+  if (!arr.length) return null;
+  const start = new Date(arr[0]?.departureTime).getTime();
+  const end = new Date(arr[arr.length - 1]?.arrivalTime).getTime();
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  return { start, end };
+};
+
 /* ─────────────── Create ─────────────── */
 export const createTrip = async (req, res) => {
   try {
@@ -55,6 +66,23 @@ export const createTrip = async (req, res) => {
       return res.status(401).json({ success: false, message: "Authentication required." });
     }
     const body = req.body || {};
+
+    /* ★ Conflict guard — only for COMPANION trips.
+       Parent-role trips are inert: they never block and are never blocked. */
+    if (body.role === "companion") {
+      const win = getTripWindowMs(body.flights);
+      if (win) {
+        const conflict = await findAnyUserTripConflict({
+          userId,
+          proposedStartMs: win.start,
+          proposedEndMs: win.end,
+        });
+        if (conflict) {
+          return res.status(409).json({ success: false, message: conflict });
+        }
+      }
+    }
+
     const payload = {
       role: body.role,
       flights: body.flights,
@@ -168,7 +196,6 @@ export const getMatches = async (req, res) => {
     const allSubmittedTripIds = await getAllSubmittedTripIds();
     const publishedSubmittedIds = await getPublishedSubmittedTripIds();
 
-    // The trip itself must not be a submission that's still private.
     const isOwnTripSubmitted = allSubmittedTripIds.some((t) => String(t) === String(trip._id));
     const isOwnTripPublished = publishedSubmittedIds.some((t) => String(t) === String(trip._id));
     if (isOwnTripSubmitted && !isOwnTripPublished) {
@@ -372,6 +399,24 @@ export const createTravelBuddyRequest = async (req, res) => {
       });
     }
 
+    /* ★ Conflict guard — only when the submitted trip is COMPANION.
+       Requesting to join a COMPANION target means the submitted trip is
+       PARENT → inert, skip. Requesting to join a PARENT target means the
+       submitted trip is COMPANION → check against rides + own companion trips. */
+    if (tripPayload.role === "companion") {
+      const win = getTripWindowMs(tripPayload.flights);
+      if (win) {
+        const conflict = await findAnyUserTripConflict({
+          userId,
+          proposedStartMs: win.start,
+          proposedEndMs: win.end,
+        });
+        if (conflict) {
+          return res.status(409).json({ success: false, message: conflict });
+        }
+      }
+    }
+
     const safe = {
       role: tripPayload.role,
       flights: tripPayload.flights,
@@ -400,8 +445,6 @@ export const createTravelBuddyRequest = async (req, res) => {
         recipientContactConsent: false,
         recipientConsentAt: null,
         status: "PENDING",
-        // ★ Store the requester's publish-on-reject preference on the request
-        //   so the browse query can honour it.
         publishOnReject: publishOnReject === true,
       });
     } catch (err) {
@@ -514,8 +557,6 @@ export const respondToTravelBuddyRequest = async (req, res) => {
       );
       if (!rejected) return res.status(409).json({ success: false, message: "This request was already processed." });
 
-      // ★ Move the submitted trip to CANCELLED so it leaves the open pool
-      //   and appears in the requester's History tab.
       await TravelBuddy.findByIdAndUpdate(rejected.submittedTripId, {
         $set: { status: "CANCELLED", matchedWith: null },
       });
@@ -569,8 +610,6 @@ export const respondToTravelBuddyRequest = async (req, res) => {
       { $set: { status: "REJECTED", respondedAt: new Date() } }
     );
 
-    // ★ Auto-rejected competitor requests also get their submissions cancelled
-    //   so they show in the requester's History rather than sitting invisible.
     const otherPending = await TravelBuddyRequest.find({
       targetTripId: targetTrip._id,
       _id: { $ne: request._id },
@@ -740,6 +779,26 @@ export const updateTrip = async (req, res) => {
     }
 
     const body = req.body || {};
+
+    /* ★ Conflict guard — only for COMPANION trips.
+       Effective role = body.role if provided, else existing trip.role.
+       Parent-role trips are inert and skip the check entirely. */
+    const effectiveRole = body.role !== undefined ? body.role : trip.role;
+    if (effectiveRole === "companion" && body.flights !== undefined) {
+      const win = getTripWindowMs(body.flights);
+      if (win) {
+        const conflict = await findAnyUserTripConflict({
+          userId,
+          proposedStartMs: win.start,
+          proposedEndMs: win.end,
+          excludeTripId: id,
+        });
+        if (conflict) {
+          return res.status(409).json({ success: false, message: conflict });
+        }
+      }
+    }
+
     const update = {};
     if (body.role !== undefined) update.role = body.role;
     if (body.flights !== undefined) update.flights = body.flights;
@@ -793,7 +852,6 @@ export const updateTrip = async (req, res) => {
         { $set: { status: "REJECTED", respondedAt: new Date() } }
       );
 
-      // Also cancel the submitted trips so they show in History
       await TravelBuddy.updateMany(
         { _id: { $in: pendingOnTrip.map((r) => r.submittedTripId) } },
         { $set: { status: "CANCELLED", matchedWith: null } }
