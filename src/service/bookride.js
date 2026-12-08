@@ -68,11 +68,10 @@ export const findUserTimeConflict = async ({
           hour: "2-digit",
           minute: "2-digit",
         });
-      return `This trip overlaps with your existing ${
-        other.kind === "request" ? "ride request" : "ride"
-      } from ${other.from} → ${other.destination} on ${fmt(
-        exStart
-      )}. Please choose a different time.`;
+      return `This trip overlaps with your existing ${other.kind === "request" ? "ride request" : "ride"
+        } from ${other.from} → ${other.destination} on ${fmt(
+          exStart
+        )}. Please choose a different time.`;
     }
   }
   return null;
@@ -354,18 +353,35 @@ const getBookRideService = async (userId, type) => {
       .lean();
 
     return addBookRideImageUrlsToList(bookings);
+
+
   }
+
+
 
   if (type === "received") {
     const bookings = await BookRide.find({ rideOwner: userId })
       .populate({
         path: "rideId",
         populate: [
-          { path: "createdBy", select: "firstName lastName email profileImage" },
-          { path: "actualDriver", select: "firstName lastName profileImage zipcode language" },
+          {
+            path: "createdBy",
+            select: "firstName lastName email profileImage",
+          },
+          {
+            path: "actualDriver",
+            select: "firstName lastName profileImage zipcode language",
+          },
         ],
       })
-      .populate("requestedBy", "firstName lastName profileImage")
+      .populate({
+        path: "requestedBy",
+        select: "firstName lastName profileImage ratingAvg ratingCount ratingSum completedRideCount referredBy",
+        populate: {
+          path: "referredBy",
+          select: "firstName lastName",
+        },
+      })
       .sort({ createdAt: -1 })
       .lean();
 

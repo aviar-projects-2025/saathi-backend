@@ -5,7 +5,8 @@ import Ride from "../model/ride.js";
 import User from "../model/user.js";
 import { getProfileImageSignedUrl } from "../controller/s3Controller.js";
 import { derivePublicLocationLabel } from "../utils/location.js";
-import { autoRejectPendingOnStart } from "./bookride.js";   // ★ NEW
+import { autoRejectPendingOnStart } from "./bookride.js";
+import { getUserById } from "../service/user.js"
 
 export const createRideService = async (data) => {
   return await Ride.create(data);
@@ -15,13 +16,20 @@ export const createRideService = async (data) => {
    TC-1: backfill public labels on every read (legacy safety)
    TC-19: enrich with derived properties used by card renderers
    ────────────────────────────────────────────────────────── */
-const enrichRide = (ride) => {
+const enrichRide = async (ride) => {
   if (!ride) return ride;
+
+  const userId = ride.createdBy?._id || ride.createdBy;
+
+  const user = userId ? await getUserById(userId) : null;
   return {
     ...ride,
-    fromPublic: ride.fromPublic || derivePublicLocationLabel(ride.from),
+    createdBy: user || ride.createdBy,
+    fromPublic:
+      ride.fromPublic || derivePublicLocationLabel(ride.from),
     destinationPublic:
-      ride.destinationPublic || derivePublicLocationLabel(ride.destination),
+      ride.destinationPublic ||
+      derivePublicLocationLabel(ride.destination),
   };
 };
 
@@ -44,7 +52,9 @@ const fetchMyRideCategory = async ({ query, pageNumber, limitNumber, skip, sort 
     .limit(limitNumber)
     .lean();
 
-  const enriched = rides.map(enrichRide);
+  const enriched = await Promise.all(
+    rides.map((ride) => enrichRide(ride))
+  );
   const ridesWithImageUrls = await addRideProfileImageUrlsToList(enriched);
 
   return {
@@ -271,8 +281,14 @@ export const getAllRideService = async ({
     .limit(limitNumber)
     .lean();
 
-  const enriched = rides.map(enrichRide);
-  const ridesWithImageUrls = await addRideProfileImageUrlsToList(enriched);
+  const enriched = await Promise.all(
+    rides.map((ride) => enrichRide(ride))
+  );
+
+
+  const ridesWithImageUrls =
+    await addRideProfileImageUrlsToList(enriched);
+
 
   return {
     rides: ridesWithImageUrls,
