@@ -3,10 +3,70 @@ import Ride from "../model/ride.js";
 import BookRide from "../model/bookride.js";
 import { emitNotification } from "../../socket.js";
 import { createNotificationService } from "../service/notification.js";
+import User from "../model/user.js";
 
 cron.schedule("* * * * *", async () => {
   try {
     const now = new Date();
+
+
+    // --------------------------------------------------
+    // AUTO COMPLETE RIDES
+    // Complete 1 hour after scheduled endTime
+    // --------------------------------------------------
+
+    const completionCutoff = new Date(
+      now.getTime() - 60 * 60 * 1000
+    );
+
+    const ridesToComplete = await Ride.find({
+      travelStatus: { $in: ["Started", "Ongoing"] },
+      endTime: {
+        $ne: null,
+        $lte: completionCutoff,
+      },
+    }).select("_id createdBy");
+
+    for (const ride of ridesToComplete) {
+      try {
+        // Atomic update prevents the same ride being completed twice
+        const completedRide = await Ride.findOneAndUpdate(
+          {
+            _id: ride._id,
+            travelStatus: { $in: ["Started", "Ongoing"] },
+            endTime: {
+              $ne: null,
+              $lte: completionCutoff,
+            },
+          },
+          {
+            $set: {
+              travelStatus: "Completed",
+              status: "COMPLETED",
+            },
+          },
+          { new: true }
+        );
+
+        if (!completedRide) continue;
+
+        // Increment completed ride count only after successful transition
+        await User.findByIdAndUpdate(completedRide.createdBy, {
+          $inc: { completedRideCount: 1 },
+        });
+
+        console.log(
+          "[RIDE CRON] Automatically completed:",
+          completedRide._id.toString()
+        );
+      } catch (error) {
+        console.error(
+          "[RIDE CRON] Auto completion failed:",
+          ride._id,
+          error.message
+        );
+      }
+    }
 
     // --------------------------------------------------
     // 1. Find rides whose start time has passed
@@ -19,7 +79,7 @@ cron.schedule("* * * * *", async () => {
     );
 
     if (!rides.length) {
-    //   console.log("[RIDE CRON] No rides to process");
+      //   console.log("[RIDE CRON] No rides to process");
       return;
     }
 
@@ -32,10 +92,10 @@ cron.schedule("* * * * *", async () => {
     // 2. Process each ride
     // --------------------------------------------------
     for (const ride of rides) {
-    //   console.log(
-    //     "[RIDE CRON] Processing ride:",
-    //     ride._id.toString()
-    //   );
+      //   console.log(
+      //     "[RIDE CRON] Processing ride:",
+      //     ride._id.toString()
+      //   );
 
       // ------------------------------------------------
       // 3. Find ACCEPTED bookings
@@ -45,10 +105,10 @@ cron.schedule("* * * * *", async () => {
         status: "ACCEPTED",
       }).select("requestedBy");
 
-    //   console.log(
-    //     "[RIDE CRON] Accepted bookings:",
-    //     acceptedBookings.length
-    //   );
+      //   console.log(
+      //     "[RIDE CRON] Accepted bookings:",
+      //     acceptedBookings.length
+      //   );
 
       // ------------------------------------------------
       // 4. Notify accepted passengers
@@ -106,10 +166,10 @@ cron.schedule("* * * * *", async () => {
         },
       });
 
-    //   console.log(
-    //     "[RIDE CRON] Owner notification sent:",
-    //     ownerId
-    //   );
+      //   console.log(
+      //     "[RIDE CRON] Owner notification sent:",
+      //     ownerId
+      //   );
 
       // ------------------------------------------------
       // 6. Find PENDING bookings
@@ -119,10 +179,10 @@ cron.schedule("* * * * *", async () => {
         status: "PENDING",
       }).select("requestedBy");
 
-    //   console.log(
-    //     "[RIDE CRON] Pending bookings:",
-    //     pendingBookings.length
-    //   );
+      //   console.log(
+      //     "[RIDE CRON] Pending bookings:",
+      //     pendingBookings.length
+      //   );
 
       // ------------------------------------------------
       // 7. Auto reject pending bookings
@@ -178,10 +238,10 @@ cron.schedule("* * * * *", async () => {
             },
           });
 
-        //   console.log(
-        //     "[RIDE CRON] Auto-rejection notification sent to:",
-        //     userId
-        //   );
+          //   console.log(
+          //     "[RIDE CRON] Auto-rejection notification sent to:",
+          //     userId
+          //   );
         }
       }
 
@@ -189,17 +249,17 @@ cron.schedule("* * * * *", async () => {
       // 9. VERY IMPORTANT:
       //    Mark ride as Started
       // ------------------------------------------------
-    //   await Ride.updateOne(
-    //     {
-    //       _id: ride._id,
-    //       travelStatus: "Waiting",
-    //     },
-    //     {
-    //       $set: {
-    //         travelStatus: "Started",
-    //       },
-    //     }
-    //   );
+      //   await Ride.updateOne(
+      //     {
+      //       _id: ride._id,
+      //       travelStatus: "Waiting",
+      //     },
+      //     {
+      //       $set: {
+      //         travelStatus: "Started",
+      //       },
+      //     }
+      //   );
 
     }
   } catch (error) {

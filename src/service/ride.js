@@ -91,7 +91,7 @@ const getMyRidesCategory = async ({ category, userObjectId, pageNumber, limitNum
         $and: [
           { createdBy: userObjectId },
           nonHelpRequestFilter,
-          { travelStatus: { $nin: ["Expired"] } },
+          // { travelStatus: { $nin: ["Expired"] } },
         ],
       },
       pageNumber,
