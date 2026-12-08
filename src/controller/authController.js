@@ -736,7 +736,7 @@ export const sendLoginOtp = async (req, res) => {
             // PROD bypass for test number — fixed (string compare)
             if (
                 process.env.NODE_ENV === "production" &&
-                phoneNumber === "+19600698332"
+                phoneNumber === "+19600698332" || "+19600698331"
             ) {
                 console.log("====================================");
                 console.log("PRODUCTION TEST OTP");
@@ -927,7 +927,7 @@ export const verifyLoginOtp = async (req, res) => {
         } else if (process.env.NODE_ENV === "production") {
 
             // PROD bypass for test number — fixed string compare
-            if (phoneNumber === "+19600698332") {
+            if (phoneNumber === "+19600698332" || "+19600698331") {
                 isOtpValid = otpValue === "123456";
             } else {
                 const verificationCheck =
