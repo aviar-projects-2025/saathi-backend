@@ -21,10 +21,20 @@ const enrichRide = async (ride) => {
 
   const userId = ride.createdBy?._id || ride.createdBy;
 
-  const user = userId ? await getUserById(userId) : null;
+  // const user = userId ? await getUserById(userId) : null;
+  const user = await User.findById(userId)
+      .select(
+        "-password -mobile -dob -inviteToken -registrationCredential -refreshToken -accessToken -otp -__v"
+      )
+      .populate(
+        "referredBy",
+        "firstName lastName profileImage city language createdAt"
+      )
+      .lean();
+  
   return {
     ...ride,
-    // createdBy: user || ride.createdBy,
+    createdBy: user,
     fromPublic:
       ride.fromPublic || derivePublicLocationLabel(ride.from),
     destinationPublic:

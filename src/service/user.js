@@ -52,31 +52,38 @@ export const getAllUsers = async () => {
 };
 
 // ★ FIXED: Attach signed URL for the main user AND the referredBy user
+
 export const getUserById = async (id) => {
   const user = await User.findById(id)
-    // ★ exclude private fields; include approval + referrer
-    .select(" -registrationCredential -__v")
     .populate(
       "referredBy",
-      "firstName lastName profileImage city language approvedAt createdAt"
+      "firstName lastName profileImage city language createdAt"
     )
     .lean();
 
   if (!user) return null;
 
-  // Sign the main user's image
-  let userWithUrl = await attachSignedProfileUrl(user);
+  const userWithUrl = await attachSignedProfileUrl(user);
 
-  // Sign the referrer's image
-  if (userWithUrl.referredBy && typeof userWithUrl.referredBy === "object") {
-    userWithUrl.referredBy = await attachSignedProfileUrl(userWithUrl.referredBy);
+  if (
+    userWithUrl.referredBy &&
+    typeof userWithUrl.referredBy === "object"
+  ) {
+    userWithUrl.referredBy = await attachSignedProfileUrl(
+      userWithUrl.referredBy
+    );
   }
 
-  // ★ How many members this user has vouched for
-  const membersReferred = await User.countDocuments({ referredBy: id });
+  const membersReferred = await User.countDocuments({
+    referredBy: id,
+  });
 
-  return { ...userWithUrl, membersReferred };
+  return {
+    ...userWithUrl,
+    membersReferred,
+  };
 };
+
 
 export const loggedinUser = async (email) => {
   return null; // (placeholder — no implementation in original)
