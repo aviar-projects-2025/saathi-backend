@@ -24,7 +24,7 @@ const enrichRide = async (ride) => {
   const user = userId ? await getUserById(userId) : null;
   return {
     ...ride,
-    createdBy: user || ride.createdBy,
+    // createdBy: user || ride.createdBy,
     fromPublic:
       ride.fromPublic || derivePublicLocationLabel(ride.from),
     destinationPublic:
@@ -484,6 +484,7 @@ const addRideProfileImageUrls = async (ride) => {
   if (!ride) return ride;
   const rideData =
     typeof ride.toObject === "function" ? ride.toObject() : { ...ride };
+    console.log(rideData,'rideData')
   const [createdBy, actualDriver] = await Promise.all([
     addProfileImageUrl(rideData.createdBy),
     addProfileImageUrl(rideData.actualDriver),

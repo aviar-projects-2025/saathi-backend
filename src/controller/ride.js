@@ -167,7 +167,7 @@ export const getRides = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      totalRides: result.totalRides,
+      totalRides: result?.totalRides,
       page: result.page,
       limit: result.limit,
       hasMore: result.hasMore,
