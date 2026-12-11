@@ -284,6 +284,7 @@ export const getAllRideService = async ({
   const totalRides = await Ride.countDocuments(query);
 
   const rides = await Ride.find(query)
+    .select(" -notes")
     .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
     .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
     .sort({ startTime: 1 })
