@@ -23,6 +23,13 @@ const requestRide = async (req, res) => {
   try {
     const { rideId } = req.params;
     const data = req.body;
+    const requesterId = req.user?.userId || req.user?.id || req.user?._id;
+    if (!requesterId) {
+      return res.status(401).json({ success: false, message: "Unauthorized user" });
+    }
+    if (String(requesterId) !== String(data?.requestedBy)) {
+      return res.status(403).json({ success: false, message: "Invalid requester" });
+    }
 
     const ride = await Ride.findById(rideId).select(
       "totalSeats createdBy modeOfTravel from destination startTime duration availableSeats"
@@ -32,6 +39,22 @@ const requestRide = async (req, res) => {
     }
     if (ride.createdBy.toString() === data.requestedBy.toString()) {
       return res.status(400).json({ success: false, message: "You cannot request your own ride" });
+    }
+
+    // TC-02: enforce the cancellation limit on the server.
+    const cancelledRequestCount = await Bookride.countDocuments({
+      rideId,
+      requestedBy: requesterId,
+      status: "CANCELLED",
+    });
+    if (cancelledRequestCount >= 3) {
+      return res.status(403).json({
+        success: false,
+        code: "CANCELLATION_LIMIT_REACHED",
+        message: "You have cancelled this ride request 3 times. You cannot request this ride again.",
+        cancelledRequestCount,
+        maxCancellations: 3,
+      });
     }
 
     const rideStartMs = new Date(ride.startTime).getTime();

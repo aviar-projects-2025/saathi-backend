@@ -406,19 +406,25 @@ export const deleteRideService = async (id) => {
   return await Ride.findByIdAndDelete(id);
 };
 
+
 export const updateRideService = async (id, data) => {
-  // ★ TC-19: block edits on expired rides
-  const current = await Ride.findById(id).select("travelStatus status").lean();
-  if (current?.travelStatus === "Expired" || current?.status === "EXPIRED") {
-    throw new Error("This ride has expired and can no longer be edited.");
+  const existingRide = await Ride.findById(id);
+
+  if (!existingRide) {
+    throw new Error("Ride not found");
   }
 
-  await BookRide.updateMany(
-    { rideId: id, status: "PENDING" },
-    { status: "AUTO_REJECTED" }
-  );
+  // Block edits on expired rides.
+  if (
+    existingRide.travelStatus === "Expired" ||
+    existingRide.status === "EXPIRED"
+  ) {
+    throw new Error(
+      "This ride has expired and can no longer be edited."
+    );
+  }
 
-  // ★ TC-19: keep `status` in sync with `travelStatus`
+  // Keep status in sync with travelStatus.
   const derivedStatus =
     data.travelStatus === "Completed"
       ? "COMPLETED"
@@ -429,38 +435,61 @@ export const updateRideService = async (id, data) => {
           : undefined;
 
   const patch = { ...data };
-  if (derivedStatus) patch.status = derivedStatus;
 
-  const existingRide = await Ride.findById(id);
-  const updatedRide = await Ride.findByIdAndUpdate(id, patch, { new: true });
-
-  if (
-    existingRide.travelStatus !== "Completed" &&
-    updatedRide?.travelStatus === "Completed"
-  ) {
-    await User.findByIdAndUpdate(updatedRide.createdBy, {
-      $inc: { completedRideCount: 1 },
-    });
+  if (derivedStatus) {
+    patch.status = derivedStatus;
   }
 
-  /* ──────────────────────────────────────────────────────────
-     ★ NEW: when a ride transitions to "Started", auto-reject
-     any pending seats that were never approved before the
-     ride began. Approved seats stay intact.
-     Runs on BOTH ride kinds — offer rides started by the owner
-     and matched request rides started by the helper-driver.
-     ────────────────────────────────────────────────────────── */
+  const updatedRide = await Ride.findByIdAndUpdate(
+    id,
+    patch,
+    { new: true }
+  );
+
+  if (!updatedRide) {
+    throw new Error("Ride not found");
+  }
+
+  const previousStatus = existingRide.travelStatus;
+  const currentStatus = updatedRide.travelStatus;
+
+  // Increment completed ride count.
   if (
-    updatedRide?.travelStatus === "Started" &&
-    existingRide?.travelStatus !== "Started"
+    previousStatus !== "Completed" &&
+    currentStatus === "Completed"
+  ) {
+    await User.findByIdAndUpdate(
+      updatedRide.createdBy,
+      {
+        $inc: {
+          completedRideCount: 1,
+        },
+      }
+    );
+  }
+
+  // Auto-reject pending seats and notify requested users
+  // when the ride starts or completes.
+  if (
+    ["Started", "Completed"].includes(currentStatus) &&
+    previousStatus !== currentStatus
   ) {
     try {
-      await autoRejectPendingOnStart(updatedRide._id);
+      const result = await autoRejectPendingOnStart(
+        updatedRide._id,
+        currentStatus
+      );
+
+      console.log(
+        "[RIDE][AUTO_REJECT]",
+        updatedRide._id.toString(),
+        "Rejected bookings:",
+        result.modifiedCount
+      );
+
     } catch (autoRejectErr) {
-      // Never fail the start transition because of the cleanup —
-      // log so you can replay it manually if it ever fails.
       console.error(
-        "[RIDE_START][AUTO_REJECT_FAILED]",
+        "[RIDE][AUTO_REJECT_FAILED]",
         updatedRide._id,
         autoRejectErr.message
       );
@@ -469,6 +498,7 @@ export const updateRideService = async (id, data) => {
 
   return updatedRide;
 };
+
 
 /* ═════════════════════════════════════════════════════════════
    HELPERS

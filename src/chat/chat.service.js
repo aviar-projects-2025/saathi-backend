@@ -74,14 +74,6 @@ export const getOrCreateChatService = async ({ currentUserId, otherUserId }) => 
   }
 
   const status = await getBlockStatusService({ userId: currentUserId, otherUserId });
-  if (status.isBlocked) {
-    throw new Error(
-      status.blockedByMe
-        ? "You have blocked this user. Unblock to message."
-        : "You cannot message this user."
-    );
-  }
-
   // Only approved members can be messaged
   await assertUserIsApproved(otherUserId);
 
@@ -92,6 +84,14 @@ export const getOrCreateChatService = async ({ currentUserId, otherUserId }) => 
     .populate("lastMessage");
 
   if (!chat) {
+  if (status.isBlocked) {
+    throw new Error(
+      status.blockedByMe
+        ? "You have blocked this user. Unblock to message."
+        : "You cannot message this user."
+    );
+  }
+
     chat = await Chat.create({
       participants: [currentUserId, otherUserId],
       participantKey,
@@ -105,7 +105,7 @@ export const getOrCreateChatService = async ({ currentUserId, otherUserId }) => 
     await Chat.updateOne({ _id: chat._id }, { $pull: { hiddenFor: currentUserId } });
   }
 
-  return await formatChat(chat);
+  return { ...(await formatChat(chat)), ...status };
 };
 
 /* ─────────── Get all conversations ─────────── */
@@ -116,7 +116,6 @@ export const getUserChatsService = async (userId) => {
   ]);
 
   const excluded = [
-    ...[...blockedIds].map((id) => new mongoose.Types.ObjectId(id)),
     ...unapprovedIds,
   ];
 
@@ -132,7 +131,10 @@ export const getUserChatsService = async (userId) => {
     .sort({ lastMessageAt: -1, updatedAt: -1 })
     .lean();
 
-  return await Promise.all(chats.map(formatChat));
+  return await Promise.all(chats.map(async chat => {
+    const otherUserId = chat.participants.find(p => String(p?._id || p) !== String(userId))?._id;
+    return { ...(await formatChat(chat)), ...(otherUserId ? await getBlockStatusService({userId, otherUserId}) : {}) };
+  }));
 };
 
 /* ─────────── Get messages ─────────── */
@@ -261,8 +263,11 @@ export const listChattableUsersService = async ({ userId, search = "", page = 1,
   const blockedIds = await listMutuallyBlockedIdsService(userId);
   const blockedArr = [...blockedIds].map((id) => new mongoose.Types.ObjectId(id));
 
+  const existingChats = await Chat.find({ participants: userObjectId, hiddenFor: { $ne: userObjectId } }).select("participants").lean();
+  const existingIds = new Set(existingChats.flatMap(c => c.participants.map(String)));
+  const excludedBlocked = blockedArr.filter(id => !existingIds.has(String(id)));
   const userFilter = {
-    _id: { $ne: userObjectId, $nin: blockedArr },
+    _id: { $ne: userObjectId, $nin: excludedBlocked },
     refApprove: APPROVED, // only approved users can be chatted with
   };
 
@@ -307,6 +312,7 @@ export const listChattableUsersService = async ({ userId, search = "", page = 1,
       const chat = chatByOtherUserId[String(u._id)];
       const last = chat?.lastMessage;
       const signedUser = await addProfileImageUrl(u);
+      const status = blockedIds.has(String(u._id)) ? await getBlockStatusService({userId, otherUserId: u._id}) : {blockedByMe:false, blockedMe:false, isBlocked:false};
 
       return {
         _id: u._id,
@@ -317,7 +323,8 @@ export const listChattableUsersService = async ({ userId, search = "", page = 1,
         lastMessage: last?.deletedForEveryone ? "This message was deleted" : last?.text || null,
         lastMessageAt: chat?.lastMessageAt || null,
         chatId: chat?._id || null,
-        isBlockedByMe: false,
+        ...status,
+        isBlockedByMe: status.blockedByMe,
       };
     })
   );

@@ -3,6 +3,8 @@ import BookRide from "../model/bookride.js";
 import Ride from "../model/ride.js";
 import TravelBuddy from "../model/travelBuddy.js";
 import { getProfileImageSignedUrl } from "../controller/s3Controller.js";
+import { emitNotification } from "../../socket.js";
+import { createNotificationService } from "./notification.js";
 
 /* ═════════════════════════════════════════════════════════════
    ★ CONFLICT HELPER — shared by controller/ride.js and
@@ -493,52 +495,153 @@ const deleteBookRideService = async (id) => {
 /* ─────────────────────────────────────────────────────────────
    Auto-reject pending seats when a ride starts
    ───────────────────────────────────────────────────────────── */
-const autoRejectPendingOnStart = async (rideId) => {
-  if (!rideId) return { affected: [], modifiedCount: 0 };
-
-  const affectedBefore = await BookRide.find({
-    rideId,
-    pendingReqSeats: { $gt: 0 },
-    status: { $nin: ["CANCELLED", "REJECTED"] },
-  })
-    .populate("requestedBy", "_id firstName lastName")
-    .populate("rideId", "_id from destination createdBy")
-    .lean();
-
-  if (affectedBefore.length === 0) {
+const autoRejectPendingOnStart = async (
+  rideId,
+  travelStatus = "Started"
+) => {
+  if (!rideId) {
     return { affected: [], modifiedCount: 0 };
   }
 
-  const result = await BookRide.updateMany(
-    {
-      rideId,
-      pendingReqSeats: { $gt: 0 },
-      status: { $nin: ["CANCELLED", "REJECTED"] },
+  const ride = await Ride.findById(rideId)
+    .select("_id createdBy")
+    .lean();
+
+  if (!ride) {
+    return { affected: [], modifiedCount: 0 };
+  }
+
+  const pendingBookings = await BookRide.find({
+    rideId,
+    pendingReqSeats: { $gt: 0 },
+    status: {
+      $in: ["PENDING", "ACCEPTED", "APPROVED"],
     },
-    [
-      {
-        $set: {
-          rejectedSeats: {
-            $add: [{ $ifNull: ["$rejectedSeats", 0] }, "$pendingReqSeats"],
-          },
-          pendingReqSeats: 0,
-          pendingMembers: [],
+  }).lean();
+
+  const affected = [];
+  let modifiedCount = 0;
+
+  for (const booking of pendingBookings) {
+    try {
+      // Atomically reject only the pending seats.
+      // Return the booking before the update.
+      const previousBooking = await BookRide.findOneAndUpdate(
+        {
+          _id: booking._id,
+          pendingReqSeats: { $gt: 0 },
           status: {
-            $cond: [
-              { $gt: [{ $ifNull: ["$approvedSeats", 0] }, 0] },
-              "ACCEPTED",
-              "REJECTED",
-            ],
+            $in: ["PENDING", "ACCEPTED", "APPROVED"],
           },
         },
-      },
-    ],
-    { updatePipeline: true }
-  );
+        [
+          {
+            $set: {
+              rejectedSeats: {
+                $add: [
+                  { $ifNull: ["$rejectedSeats", 0] },
+                  "$pendingReqSeats",
+                ],
+              },
+
+              pendingReqSeats: 0,
+              pendingMembers: [],
+
+              status: {
+                $cond: [
+                  {
+                    $gt: [
+                      { $ifNull: ["$approvedSeats", 0] },
+                      0,
+                    ],
+                  },
+                  "ACCEPTED",
+                  "REJECTED",
+                ],
+              },
+            },
+          },
+        ],
+        {
+          new: false,
+          updatePipeline: true,
+        }
+      ).lean();
+
+      // Already processed by another execution.
+      if (!previousBooking) continue;
+
+      affected.push(previousBooking);
+      modifiedCount++;
+
+      if (!previousBooking.requestedBy) continue;
+
+      const userId = previousBooking.requestedBy;
+      const rejectedSeats = previousBooking.pendingReqSeats;
+      const approvedSeats = previousBooking.approvedSeats || 0;
+
+      const isExtraSeatRequest = approvedSeats > 0;
+
+      const reason =
+        travelStatus === "Completed"
+          ? "the ride has already been completed"
+          : "the ride has already started";
+
+      const message = isExtraSeatRequest
+        ? `Your extra seat request (${rejectedSeats} seat(s)) was automatically rejected because ${reason}.`
+        : `Your ride request was automatically rejected because ${reason}.`;
+
+      // Save notification in database.
+      const notification = await createNotificationService({
+        userId,
+        actorId: ride.createdBy,
+        type: "request_rejected",
+        category: "Request Rejected",
+        message,
+        data: {
+          rideId: ride._id,
+          requestId: previousBooking._id,
+          rejectedSeats,
+          approvedSeats,
+          autoRejected: true,
+          isExtraSeatRequest,
+        },
+      });
+
+      // Send real-time notification to requested user.
+      emitNotification(userId.toString(), {
+        _id: notification?._id,
+        type: "request_rejected",
+        category: "Request Rejected",
+        message,
+        data: {
+          _id: notification?._id,
+          rideId: ride._id,
+          requestId: previousBooking._id,
+          rejectedSeats,
+          approvedSeats,
+          autoRejected: true,
+          isExtraSeatRequest,
+        },
+      });
+
+      console.log(
+        "[AUTO_REJECT] Notification sent to:",
+        userId.toString()
+      );
+
+    } catch (error) {
+      console.error(
+        "[AUTO_REJECT][FAILED]",
+        booking._id,
+        error.message
+      );
+    }
+  }
 
   return {
-    affected: affectedBefore,
-    modifiedCount: result.modifiedCount || 0,
+    affected,
+    modifiedCount,
   };
 };
 
