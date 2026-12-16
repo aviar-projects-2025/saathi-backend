@@ -157,14 +157,10 @@ export const getRides = async (req, res) => {
       limit: req.query.limit || 10,
     });
 
-    console.log(result,'result')
-
     const rideIds = result.rides.map((r) => r._id);
     const acceptedSet = await acceptedRideIdsFor(userId, rideIds);
     console.log(acceptedSet,'accept')
     const data = result.rides.map((r) => sanitizeRideForViewer(r, userId, acceptedSet));
-
-    console.log(data,'dataa')
 
     return res.status(200).json({
       success: true,

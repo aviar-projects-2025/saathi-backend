@@ -1,8 +1,7 @@
 import { derivePublicLocationLabel } from "./location.js";
 export const publicLabel = value => derivePublicLocationLabel(value || "") || "";
-export const publicUserFields = "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount referredBy";
+export const publicUserFields = "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount referredBy createdAt";
 export const publicRide = ride => {
-    console.log(ride,'rrrrr')
   if (!ride) return ride;
   const r = ride.toObject ? ride.toObject() : ride;
   const from = publicLabel(r.from), destination = publicLabel(r.destination);

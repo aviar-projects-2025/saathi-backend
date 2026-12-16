@@ -7,6 +7,7 @@ import { getProfileImageSignedUrl } from "../controller/s3Controller.js";
 import { derivePublicLocationLabel } from "../utils/location.js";
 import { autoRejectPendingOnStart } from "./bookride.js";
 import { getUserById } from "../service/user.js"
+import { publicUserFields } from "../utils/ridePrivacy.js";
 
 export const createRideService = async (data) => {
   return await Ride.create(data);
@@ -21,17 +22,16 @@ const enrichRide = async (ride) => {
 
   const userId = ride.createdBy?._id || ride.createdBy;
 
-  // const user = userId ? await getUserById(userId) : null;
-  const user = await User.findById(userId)
-      .select(
-        "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount referredBy"
-      )
-      .populate(
-        "referredBy",
-        "firstName lastName profileImage city language createdAt"
-      )
-      .lean();
-  
+  const user = userId
+    ? await User.findById(userId)
+        .select(publicUserFields)
+        .populate(
+          "referredBy",
+          "firstName lastName profileImage city language createdAt"
+        )
+        .lean()
+    : null;
+
   return {
     ...ride,
     createdBy: user,
@@ -42,7 +42,6 @@ const enrichRide = async (ride) => {
       derivePublicLocationLabel(ride.destination),
   };
 };
-
 const fetchMyRideCategory = async ({ query, pageNumber, limitNumber, skip, sort }) => {
   // ★ TC-4: never return non-US rides even if isUS is missing (legacy)
   const safeQuery = {
@@ -55,8 +54,8 @@ const fetchMyRideCategory = async ({ query, pageNumber, limitNumber, skip, sort 
   const totalRides = await Ride.countDocuments(safeQuery);
 
   const rides = await Ride.find(safeQuery)
-    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount")
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt")
     .sort(sort)
     .skip(skip)
     .limit(limitNumber)
@@ -285,8 +284,8 @@ export const getAllRideService = async ({
 
   const rides = await Ride.find(query)
     .select(" -notes")
-    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount")
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt")
     .sort({ startTime: 1 })
     .skip(skip)
     .limit(limitNumber)
@@ -299,8 +298,6 @@ export const getAllRideService = async ({
 
   const ridesWithImageUrls =
     await addRideProfileImageUrlsToList(enriched);
-
-    console.log(ridesWithImageUrls,'ridesWithImageUrls')
 
   return {
     rides: ridesWithImageUrls,
@@ -395,8 +392,8 @@ export const getMyRideCountsService = async ({ userId }) => {
    ═════════════════════════════════════════════════════════════ */
 export const getRideById = async (id) => {
   const ride = await Ride.findById(id)
-    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount");
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt");
 
   if (!ride) return null;
   const lean = typeof ride.toObject === "function" ? ride.toObject() : ride;
