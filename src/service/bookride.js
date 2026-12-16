@@ -1,3 +1,4 @@
+import { safeBooking } from "../utils/ridePrivacy.js";
 import mongoose from "mongoose";
 import BookRide from "../model/bookride.js";
 import Ride from "../model/ride.js";
@@ -277,40 +278,43 @@ const getSentRequestsService = async (userId) => {
     .populate({
       path: "rideId",
       populate: [
-        { path: "createdBy", select: "firstName lastName email profileImage" },
-        { path: "actualDriver", select: "firstName lastName profileImage zipcode language" },
+        { path: "createdBy", select: "firstName lastName profileImage ratingAvg ratingCount completedRideCount" },
+        { path: "actualDriver", select: "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount" },
       ],
     })
-    .populate("requestedBy", "firstName lastName email profileImage")
+    .populate("requestedBy", "firstName lastName profileImage ratingAvg ratingCount completedRideCount")
     .sort({ createdAt: -1 })
     .lean();
 
-  return addBookRideImageUrlsToList(bookings);
+  return (await addBookRideImageUrlsToList(bookings)).map(b=>safeBooking(b,userId));
 };
 
 /* ─────────────────────────────────────────────────────────────
    Edit
    ───────────────────────────────────────────────────────────── */
-const editBookRideService = async (requestId, updates) => {
-  const existingRequest = await BookRide.findById(requestId);
+const editBookRideService = async (requestId, updates, userId) => {
+  if (!userId) throw new Error("Unauthorized");
+  const existingRequest = await BookRide.findOne({_id:requestId,requestedBy:userId,status:{$in:["PENDING","ACCEPTED"]}});
   if (!existingRequest) throw new Error("Request not found");
 
   const ride = await Ride.findById(existingRequest.rideId);
   if (!ride) throw new Error("Ride not found");
 
+  if (ride.travelStatus !== "Waiting") throw new Error("Ride is closed");
   const newPendingMembers = Array.isArray(updates.pendingMembers)
     ? updates.pendingMembers
     : existingRequest.pendingMembers || [];
 
-  const approvedCount = existingRequest.members?.length || 0;
+  const approvedCount = Number(existingRequest.approvedSeats || 0);
   const pendingCount = newPendingMembers.length;
   const totalMembersCount = approvedCount + pendingCount;
+  if (pendingCount > Number(ride.availableSeats || 0) || totalMembersCount < 1 || totalMembersCount > 7) throw new Error("Invalid seat count");
 
   const pendingReqSeats =
     existingRequest.status === "ACCEPTED" ? pendingCount : totalMembersCount;
 
   const finalUpdates = {
-    ...updates,
+    ...Object.fromEntries(["phone", "message"].filter(k => Object.prototype.hasOwnProperty.call(updates,k)).map(k => [k,updates[k]])),
     pendingMembers: newPendingMembers,
     membersCount: totalMembersCount,
     seatsRequested: totalMembersCount,
@@ -319,17 +323,17 @@ const editBookRideService = async (requestId, updates) => {
 
   delete finalUpdates.members;
 
-  const updatedRequest = await BookRide.findByIdAndUpdate(
-    requestId,
-    finalUpdates,
-    { new: true },
+  const updatedRequest = await BookRide.findOneAndUpdate(
+    {_id:requestId,requestedBy:userId,status:existingRequest.status},
+    {$set:finalUpdates},
+    { new: true, runValidators:true },
   )
-    .populate("requestedBy", "firstName lastName email profileImage")
+    .populate("requestedBy", "firstName lastName profileImage ratingAvg ratingCount completedRideCount")
     .populate({
       path: "rideId",
       populate: [
-        { path: "createdBy", select: "firstName lastName email profileImage" },
-        { path: "actualDriver", select: "firstName lastName profileImage zipcode language" },
+        { path: "createdBy", select: "firstName lastName profileImage ratingAvg ratingCount completedRideCount" },
+        { path: "actualDriver", select: "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount" },
       ],
     })
     .lean();
@@ -346,15 +350,15 @@ const getBookRideService = async (userId, type) => {
       .populate({
         path: "rideId",
         populate: [
-          { path: "createdBy", select: "firstName lastName email profileImage" },
-          { path: "actualDriver", select: "firstName lastName profileImage zipcode language" },
+          { path: "createdBy", select: "firstName lastName profileImage ratingAvg ratingCount completedRideCount" },
+          { path: "actualDriver", select: "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount" },
         ],
       })
-      .populate("requestedBy", "firstName lastName email profileImage")
+      .populate("requestedBy", "firstName lastName profileImage ratingAvg ratingCount completedRideCount")
       .sort({ createdAt: -1 })
       .lean();
 
-    return addBookRideImageUrlsToList(bookings);
+    return (await addBookRideImageUrlsToList(bookings)).map(b=>safeBooking(b,userId));
 
 
   }
@@ -368,11 +372,11 @@ const getBookRideService = async (userId, type) => {
         populate: [
           {
             path: "createdBy",
-            select: "firstName lastName email profileImage",
+            select: "firstName lastName profileImage ratingAvg ratingCount completedRideCount",
           },
           {
             path: "actualDriver",
-            select: "firstName lastName profileImage zipcode language",
+            select: "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount",
           },
         ],
       })
@@ -387,7 +391,7 @@ const getBookRideService = async (userId, type) => {
       .sort({ createdAt: -1 })
       .lean();
 
-    return addBookRideImageUrlsToList(bookings);
+    return (await addBookRideImageUrlsToList(bookings)).map(b=>safeBooking(b,userId));
   }
 
   return [];
@@ -488,8 +492,10 @@ const getBookRideById = async (id) => {
   return await BookRide.findById(id);
 };
 
-const deleteBookRideService = async (id) => {
-  return await BookRide.findByIdAndDelete(id);
+const deleteBookRideService = async (id, userId) => {
+  if (!userId) throw new Error("Unauthorized");
+  // Preserve cancellation history and prevent deleting approved seats.
+  return await BookRide.findOneAndUpdate({_id:id,requestedBy:userId,status:"PENDING",approvedSeats:0},{$set:{status:"CANCELLED",pendingReqSeats:0,pendingMembers:[]}},{new:true});
 };
 
 /* ─────────────────────────────────────────────────────────────

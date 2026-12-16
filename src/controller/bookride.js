@@ -1,3 +1,4 @@
+import { safeBooking, publicLabel } from "../utils/ridePrivacy.js";
 import {
   editBookRideService,
   statusBookRideService,
@@ -22,21 +23,22 @@ import {
 const requestRide = async (req, res) => {
   try {
     const { rideId } = req.params;
-    const data = req.body;
+    const data = Object.fromEntries(["phone","seatsRequested","membersCount","pendingMembers","message","requestType"].filter(k=>Object.prototype.hasOwnProperty.call(req.body,k)).map(k=>[k,req.body[k]]));
     const requesterId = req.user?.userId || req.user?.id || req.user?._id;
     if (!requesterId) {
       return res.status(401).json({ success: false, message: "Unauthorized user" });
     }
-    if (String(requesterId) !== String(data?.requestedBy)) {
-      return res.status(403).json({ success: false, message: "Invalid requester" });
-    }
-
+    data.requestedBy = requesterId;
+    data.seatsRequested = Number(data.seatsRequested ?? 1);
+    if (!Number.isInteger(data.seatsRequested) || data.seatsRequested < 1 || data.seatsRequested > 7) return res.status(400).json({success:false,message:"Invalid seats"});
+    data.membersCount = data.seatsRequested;
     const ride = await Ride.findById(rideId).select(
-      "totalSeats createdBy modeOfTravel from destination startTime duration availableSeats"
+      "totalSeats createdBy modeOfTravel from destination startTime duration availableSeats status travelStatus"
     );
     if (!ride) {
       return res.status(404).json({ success: false, message: "Ride not found" });
     }
+    if (!["OPEN","FULL"].includes(ride.status) || ride.travelStatus !== "Waiting") return res.status(409).json({success:false,message:"Ride is closed"});
     if (ride.createdBy.toString() === data.requestedBy.toString()) {
       return res.status(400).json({ success: false, message: "You cannot request your own ride" });
     }
@@ -109,6 +111,7 @@ const requestRide = async (req, res) => {
 
     const bookingData = await Bookride.create({
       ...data,
+      status:"PENDING", approvedSeats:0, rejectedSeats:0, members:[],
       rideId,
       pendingReqSeats: data.seatsRequested,
       rideOwner: ride.createdBy,
@@ -122,7 +125,7 @@ const requestRide = async (req, res) => {
       "firstName lastName profileImage email"
     );
 
-    const actorName = data.firstName;
+    const actorName = populatedBooking?.requestedBy?.firstName;
 
     const notif = buildNotification({ type: "new_request", actorName });
 
@@ -166,6 +169,7 @@ const requestRide = async (req, res) => {
 const getBookride = async (req, res) => {
   try {
     const { userId } = req.params;
+    if (String(userId) !== req.user.userId) return res.status(403).json({success:false,message:"Forbidden"});
     const { type } = req.query;
     const rides = await getBookRideService(userId, type);
     res.status(200).json({ success: true, totalRides: rides.length, data: rides });
@@ -177,6 +181,7 @@ const getBookride = async (req, res) => {
 const getBookrideSend = async (req, res) => {
   try {
     const { userId } = req.params;
+    if (String(userId) !== req.user.userId) return res.status(403).json({success:false,message:"Forbidden"});
     const requests = await getSentRequestsService(userId);
     res.status(200).json({ success: true, data: requests });
   } catch (error) {
@@ -213,8 +218,12 @@ const statusBookride = async (req, res) => {
     const ride = await Ride.findById(bookingRequest.rideId);
     if (!ride) return res.status(404).json({ success: false, message: "Ride not found" });
 
+    const actor = req.user.userId;
+    const permitted = statusType === "Cancel" ? String(bookingRequest.requestedBy) === actor : String(ride.createdBy) === actor;
+    if (!permitted) return res.status(403).json({success:false,message:"Forbidden"});
+    if (!["PENDING","ACCEPTED"].includes(bookingRequest.status)) return res.status(409).json({success:false,message:"Request is closed"});
     /* ★ Block ALL booking status changes once the ride is started/finished */
-    if (["Started", "Completed", "Cancelled", "Expired"].includes(String(ride.travelStatus || ""))) {
+    if (["Started", "Ongoing", "Completed", "Cancelled", "Expired"].includes(String(ride.travelStatus || ""))) {
       return res.status(409).json({
         success: false,
         message: "This ride has already started or finished — the request can no longer be changed.",
@@ -491,10 +500,11 @@ const statusBookride = async (req, res) => {
 const editBookride = async (req, res) => {
   try {
     const { id } = req.params;
-    const updates = req.body;
+    const updates = Object.fromEntries(["phone","message","pendingMembers"].filter(k=>Object.prototype.hasOwnProperty.call(req.body,k)).map(k=>[k,req.body[k]]));
 
-    const existingBooking = await Bookride.findById(id).select("rideId requestedBy").lean();
+    const existingBooking = await Bookride.findOne({_id:id,requestedBy:req.user.userId,status:{$in:["PENDING","ACCEPTED"]}}).select("rideId requestedBy").lean();
 
+    if (!existingBooking) return res.status(404).json({success:false,message:"Request not found"});
     if (existingBooking?.rideId) {
       const ride = await Ride.findById(existingBooking.rideId).select("startTime duration").lean();
 
@@ -512,7 +522,7 @@ const editBookride = async (req, res) => {
       }
     }
 
-    const updatedRide = await editBookRideService(id, updates);
+    const updatedRide = await editBookRideService(id, updates, req.user.userId);
 
     const notif = buildNotification({
       type: "ride_request_update",
@@ -546,7 +556,7 @@ const editBookride = async (req, res) => {
       },
     });
 
-    res.status(200).json({ success: true, data: updatedRide });
+    res.status(200).json({ success: true, data: safeBooking(updatedRide, req.user.userId) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -555,7 +565,7 @@ const editBookride = async (req, res) => {
 const deleteBookride = async (req, res) => {
   try {
     const { requestId } = req.params;
-    const ride = await deleteBookRideService(requestId);
+    const ride = await deleteBookRideService(requestId, req.user.userId);
     if (!ride) return res.status(404).json({ success: false, message: "Ride request not found" });
     res.status(200).json({
       success: true,

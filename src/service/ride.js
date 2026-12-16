@@ -24,7 +24,7 @@ const enrichRide = async (ride) => {
   // const user = userId ? await getUserById(userId) : null;
   const user = await User.findById(userId)
       .select(
-        "-password -mobile -dob -inviteToken -registrationCredential -refreshToken -accessToken -otp -__v"
+        "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount referredBy"
       )
       .populate(
         "referredBy",
@@ -55,8 +55,8 @@ const fetchMyRideCategory = async ({ query, pageNumber, limitNumber, skip, sort 
   const totalRides = await Ride.countDocuments(safeQuery);
 
   const rides = await Ride.find(safeQuery)
-    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount")
     .sort(sort)
     .skip(skip)
     .limit(limitNumber)
@@ -285,8 +285,8 @@ export const getAllRideService = async ({
 
   const rides = await Ride.find(query)
     .select(" -notes")
-    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount")
     .sort({ startTime: 1 })
     .skip(skip)
     .limit(limitNumber)
@@ -300,6 +300,7 @@ export const getAllRideService = async ({
   const ridesWithImageUrls =
     await addRideProfileImageUrlsToList(enriched);
 
+    console.log(ridesWithImageUrls,'ridesWithImageUrls')
 
   return {
     rides: ridesWithImageUrls,
@@ -394,21 +395,23 @@ export const getMyRideCountsService = async ({ userId }) => {
    ═════════════════════════════════════════════════════════════ */
 export const getRideById = async (id) => {
   const ride = await Ride.findById(id)
-    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount");
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount");
 
   if (!ride) return null;
   const lean = typeof ride.toObject === "function" ? ride.toObject() : ride;
-  return addRideProfileImageUrls(enrichRide(lean));
+  return addRideProfileImageUrls(await enrichRide(lean));
 };
 
-export const deleteRideService = async (id) => {
-  return await Ride.findByIdAndDelete(id);
+export const deleteRideService = async (id, userId) => {
+  if (!userId) throw new Error("Unauthorized");
+  return await Ride.findOneAndDelete({_id:id,createdBy:userId});
 };
 
 
-export const updateRideService = async (id, data) => {
-  const existingRide = await Ride.findById(id);
+export const updateRideService = async (id, data, userId) => {
+  if (!userId) throw new Error("Unauthorized");
+  const existingRide = await Ride.findOne({_id:id,createdBy:userId});
 
   if (!existingRide) {
     throw new Error("Ride not found");
@@ -440,10 +443,10 @@ export const updateRideService = async (id, data) => {
     patch.status = derivedStatus;
   }
 
-  const updatedRide = await Ride.findByIdAndUpdate(
-    id,
-    patch,
-    { new: true }
+  const updatedRide = await Ride.findOneAndUpdate(
+    {_id:id,createdBy:userId,travelStatus:existingRide.travelStatus},
+    {$set:patch},
+    { new: true, runValidators:true }
   );
 
   if (!updatedRide) {
@@ -480,12 +483,12 @@ export const updateRideService = async (id, data) => {
         currentStatus
       );
 
-      console.log(
-        "[RIDE][AUTO_REJECT]",
-        updatedRide._id.toString(),
-        "Rejected bookings:",
-        result.modifiedCount
-      );
+      // console.log(
+      //   "[RIDE][AUTO_REJECT]",
+      //   updatedRide._id.toString(),
+      //   "Rejected bookings:",
+      //   result.modifiedCount
+      // );
 
     } catch (autoRejectErr) {
       console.error(
@@ -525,7 +528,6 @@ const addRideProfileImageUrls = async (ride) => {
   if (!ride) return ride;
   const rideData =
     typeof ride.toObject === "function" ? ride.toObject() : { ...ride };
-    console.log(rideData,'rideData')
   const [createdBy, actualDriver] = await Promise.all([
     addProfileImageUrl(rideData.createdBy),
     addProfileImageUrl(rideData.actualDriver),
