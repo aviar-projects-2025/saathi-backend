@@ -37,12 +37,12 @@ const autoCompleteExpiredTrips = async (userId) => {
     .filter((t) => {
       const last = t.flights?.[t.flights.length - 1];
       if (!last?.arrivalTime) return false;
-      return new Date(last.arrivalTime) < now;
+      return new Date(last.arrivalTime) <= now;
     })
     .map((t) => t._id);
   if (expiredIds.length) {
     await TravelBuddy.updateMany(
-      { _id: { $in: expiredIds } },
+      { _id: { $in: expiredIds }, status: { $in: ["OPEN", "MATCHED"] } },
       { $set: { status: "COMPLETED" } }
     );
   }
@@ -58,6 +58,30 @@ const getTripWindowMs = (flights) => {
   return { start, end };
 };
 
+const HOUR = 3600000;
+const requestable = (trip) => {
+  const win = getTripWindowMs(trip.flights);
+  return trip.status === "OPEN" && win && win.start >= Date.now() + HOUR;
+};
+const checkWindow = (flights, hours) => {
+  const win = getTripWindowMs(flights);
+  if (!win || !flights.every((f, i) => {
+    const start = new Date(f.departureTime).getTime();
+    const end = new Date(f.arrivalTime).getTime();
+    return Number.isFinite(start) && end > start && (!i || start >= new Date(flights[i-1].arrivalTime).getTime());
+  })) return "Invalid flight times.";
+  if (win.start < Date.now() + hours * HOUR) return `Departure must be at least ${hours} hour(s) away.`;
+  return null;
+};
+const checkConflict = async (userId, flights, excludeTripId) => {
+  const win = getTripWindowMs(flights);
+  const query = { createdBy: userId, status: { $in: ["OPEN", "MATCHED"] } };
+  if (excludeTripId) query._id = { $ne: excludeTripId };
+  const trips = await TravelBuddy.find(query).select("flights").lean();
+  if (trips.some(t => { const w = getTripWindowMs(t.flights); return w && win.start < w.end && win.end > w.start; })) return "This trip overlaps with an existing trip.";
+  return findAnyUserTripConflict({ userId, proposedStartMs: win.start, proposedEndMs: win.end, excludeTripId });
+};
+
 /* ─────────────── Create ─────────────── */
 export const createTrip = async (req, res) => {
   try {
@@ -67,21 +91,10 @@ export const createTrip = async (req, res) => {
     }
     const body = req.body || {};
 
-    /* ★ Conflict guard — only for COMPANION trips.
-       Parent-role trips are inert: they never block and are never blocked. */
-    if (body.role === "companion") {
-      const win = getTripWindowMs(body.flights);
-      if (win) {
-        const conflict = await findAnyUserTripConflict({
-          userId,
-          proposedStartMs: win.start,
-          proposedEndMs: win.end,
-        });
-        if (conflict) {
-          return res.status(409).json({ success: false, message: conflict });
-        }
-      }
-    }
+    const timeError = checkWindow(body.flights, 3);
+    if (timeError) return res.status(400).json({ success: false, message: timeError });
+    const conflict = await checkConflict(userId, body.flights);
+    if (conflict) return res.status(409).json({ success: false, message: conflict });
 
     const payload = {
       role: body.role,
@@ -189,7 +202,7 @@ export const getMatches = async (req, res) => {
 
     const trip = await TravelBuddy.findOne({ _id: id, createdBy: userId }).lean();
     if (!trip) return res.status(404).json({ success: false, message: "Trip not found" });
-    if (trip.status !== "OPEN") return res.status(400).json({ success: false, message: "Matching is available only for open trips" });
+    if (!requestable(trip)) return res.status(409).json({ success: false, message: "Matching is closed." });
     if (!Array.isArray(trip.flights) || trip.flights.length === 0) return res.status(400).json({ success: false, message: "This trip has no flight segments" });
 
     const oppositeRole = trip.role === "parent" ? "companion" : "parent";
@@ -210,7 +223,7 @@ export const getMatches = async (req, res) => {
         { status: "OPEN" },
         buildPublicTripFilter(allSubmittedTripIds, publishedSubmittedIds),
       ],
-    }).select("role flights languages help createdAt").lean();
+    }).select("role flights languages help createdAt status").lean();
 
     const tier1 = [], tier2 = [];
     const formatMatch = (candidate, tier, sharedFlight = null) => {
@@ -241,7 +254,7 @@ export const getMatches = async (req, res) => {
     const fourHrs = 4 * 60 * 60 * 1000;
 
     for (const cand of candidates) {
-      if (!cand.flights?.length) continue;
+      if (!cand.flights?.length || !requestable(cand)) continue;
       const shared = getSharedFlight(trip, cand);
       if (shared) {
         tier1.push(formatMatch(cand, 1, shared));
@@ -278,6 +291,7 @@ export const getAllTrips = async (req, res) => {
 
     const and = [
       { status: "OPEN" },
+      { "flights.0.departureTime": { $gte: new Date(Date.now() + HOUR) } },
       { createdBy: { $ne: userId } },
       buildPublicTripFilter(allSubmittedTripIds, publishedSubmittedIds),
     ];
@@ -399,23 +413,11 @@ export const createTravelBuddyRequest = async (req, res) => {
       });
     }
 
-    /* ★ Conflict guard — only when the submitted trip is COMPANION.
-       Requesting to join a COMPANION target means the submitted trip is
-       PARENT → inert, skip. Requesting to join a PARENT target means the
-       submitted trip is COMPANION → check against rides + own companion trips. */
-    if (tripPayload.role === "companion") {
-      const win = getTripWindowMs(tripPayload.flights);
-      if (win) {
-        const conflict = await findAnyUserTripConflict({
-          userId,
-          proposedStartMs: win.start,
-          proposedEndMs: win.end,
-        });
-        if (conflict) {
-          return res.status(409).json({ success: false, message: conflict });
-        }
-      }
-    }
+    if (!requestable(targetTrip)) return res.status(409).json({ success: false, message: "Requests close one hour before departure." });
+    const timeError = checkWindow(tripPayload.flights, 1);
+    if (timeError) return res.status(400).json({ success: false, message: timeError });
+    const conflict = await checkConflict(userId, tripPayload.flights);
+    if (conflict) return res.status(409).json({ success: false, message: conflict });
 
     const safe = {
       role: tripPayload.role,
@@ -548,6 +550,8 @@ export const respondToTravelBuddyRequest = async (req, res) => {
     const submittedTrip = await TravelBuddy.findOne({ _id: request.submittedTripId, createdBy: request.requesterId, status: "OPEN" });
 
     if (!targetTrip || !submittedTrip) return res.status(409).json({ success: false, message: "One of the trips is no longer open." });
+
+    if (action === "accept" && (!requestable(targetTrip) || !requestable(submittedTrip))) return res.status(409).json({ success: false, message: "Trip request window has closed." });
 
     if (action === "reject") {
       const rejected = await TravelBuddyRequest.findOneAndUpdate(
@@ -780,24 +784,12 @@ export const updateTrip = async (req, res) => {
 
     const body = req.body || {};
 
-    /* ★ Conflict guard — only for COMPANION trips.
-       Effective role = body.role if provided, else existing trip.role.
-       Parent-role trips are inert and skip the check entirely. */
-    const effectiveRole = body.role !== undefined ? body.role : trip.role;
-    if (effectiveRole === "companion" && body.flights !== undefined) {
-      const win = getTripWindowMs(body.flights);
-      if (win) {
-        const conflict = await findAnyUserTripConflict({
-          userId,
-          proposedStartMs: win.start,
-          proposedEndMs: win.end,
-          excludeTripId: id,
-        });
-        if (conflict) {
-          return res.status(409).json({ success: false, message: conflict });
-        }
-      }
-    }
+    const flights = body.flights ?? trip.flights;
+    const timeError = checkWindow(flights, 3);
+    if (timeError) return res.status(400).json({ success: false, message: timeError });
+    if (!requestable(trip)) return res.status(409).json({ success: false, message: "Trip editing is closed." });
+    const conflict = await checkConflict(userId, flights, id);
+    if (conflict) return res.status(409).json({ success: false, message: conflict });
 
     const update = {};
     if (body.role !== undefined) update.role = body.role;

@@ -1,17 +1,39 @@
+import mongoose from "mongoose";
 
-// src/controller/review.js
-
-import BookRide from "../model/bookride.js";
 import {
     createReviewService,
     getUserReviewsService,
+    getPendingReviewsService,
     updateReviewService,
     deleteReviewService,
 } from "../service/review.js";
 
+const getAuthenticatedUserId = (req) =>
+    req.user?.userId || req.user?.id || req.user?._id;
+
+const sendError = (res, error) => {
+    const status = error.statusCode || 500;
+
+    if (status === 500) {
+        console.error("REVIEW ERROR:", error);
+    }
+
+    return res.status(status).json({
+        success: false,
+        message:
+            status === 500
+                ? "Unable to process review request"
+                : error.message,
+    });
+};
+
+// ======================================================
+// CREATE REVIEW
+// ======================================================
+
 export const createReview = async (req, res) => {
     try {
-        const reviewerId = req.user?.userId || req.user?.id;
+        const reviewerId = getAuthenticatedUserId(req);
 
         if (!reviewerId) {
             return res.status(401).json({
@@ -28,10 +50,13 @@ export const createReview = async (req, res) => {
             comment,
         } = req.body;
 
-        if (!rideId || !revieweeId || !rating) {
+        if (
+            !mongoose.isValidObjectId(rideId) ||
+            !mongoose.isValidObjectId(revieweeId)
+        ) {
             return res.status(400).json({
                 success: false,
-                message: "Missing required fields",
+                message: "Invalid ride or user ID",
             });
         }
 
@@ -44,70 +69,89 @@ export const createReview = async (req, res) => {
             comment,
         });
 
-        await BookRide.findOneAndUpdate(
-            {
-                rideId,
-                requestedBy: reviewerId,
-            },
-            {
-                hasRated: true,
-            }
-        );
-
-        // Fetch the updated review list with signed profile image URLs
-        const reviews = await getUserReviewsService(revieweeId);
-
-        const createdReview = reviews.find(
-            (item) => String(item._id) === String(review._id)
-        );
-
         return res.status(201).json({
             success: true,
             message: "Rating submitted successfully",
-            data: createdReview || review,
+            data: review,
         });
-
     } catch (error) {
-        return res.status(400).json({
-            success: false,
-            message: error.message,
-        });
+        return sendError(res, error);
     }
 };
 
+// ======================================================
+// GET PENDING REVIEWS
+// ======================================================
 
+export const getPendingReviews = async (req, res) => {
+    try {
+        const userId = getAuthenticatedUserId(req);
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Unauthorized",
+            });
+        }
+
+        const pending =
+            await getPendingReviewsService(userId);
+
+        return res.status(200).json({
+            success: true,
+            data: pending,
+        });
+    } catch (error) {
+        return sendError(res, error);
+    }
+};
+
+// ======================================================
 // GET USER REVIEWS
+// ======================================================
+
 export const getUserReviews = async (req, res) => {
     try {
         const { userId } = req.params;
 
-        const reviews = await getUserReviewsService(userId);
+        if (!mongoose.isValidObjectId(userId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid user ID",
+            });
+        }
+
+        const reviews =
+            await getUserReviewsService(userId);
 
         return res.status(200).json({
             success: true,
             data: reviews,
         });
-
     } catch (error) {
-        console.error("GET USER REVIEWS ERROR:", error);
-
-        return res.status(500).json({
-            success: false,
-            message: error.message,
-        });
+        return sendError(res, error);
     }
 };
 
-
+// ======================================================
 // UPDATE REVIEW
+// ======================================================
+
 export const updateReview = async (req, res) => {
     try {
-        const reviewerId = req.user?.userId || req.user?.id;
+        const reviewerId = getAuthenticatedUserId(req);
 
         if (!reviewerId) {
             return res.status(401).json({
                 success: false,
                 message: "Unauthorized",
+            });
+        }
+
+        if (!mongoose.isValidObjectId(req.params.id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid review ID",
             });
         }
 
@@ -121,27 +165,33 @@ export const updateReview = async (req, res) => {
 
         return res.status(200).json({
             success: true,
+            message: "Review updated successfully",
             data: review,
         });
-
     } catch (error) {
-        return res.status(400).json({
-            success: false,
-            message: error.message,
-        });
+        return sendError(res, error);
     }
 };
 
-
+// ======================================================
 // DELETE REVIEW
+// ======================================================
+
 export const deleteReview = async (req, res) => {
     try {
-        const reviewerId = req.user?.userId || req.user?.id;
+        const reviewerId = getAuthenticatedUserId(req);
 
         if (!reviewerId) {
             return res.status(401).json({
                 success: false,
                 message: "Unauthorized",
+            });
+        }
+
+        if (!mongoose.isValidObjectId(req.params.id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid review ID",
             });
         }
 
@@ -152,13 +202,9 @@ export const deleteReview = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: "Review deleted",
+            message: "Review deleted successfully",
         });
-
     } catch (error) {
-        return res.status(400).json({
-            success: false,
-            message: error.message,
-        });
+        return sendError(res, error);
     }
 };

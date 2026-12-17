@@ -1,15 +1,24 @@
 import express from "express";
-import { createReview, getUserReviews } from "../controller/review.js";
+
+import {
+    createReview,
+    getUserReviews,
+    getPendingReviews,
+} from "../controller/review.js";
+
 import { verifyToken } from "../middleware/auth.js";
-// Import your auth middleware here
-// import { protect } from "../middleware/auth.js"; 
 
 const router = express.Router();
 
-// Assuming you have a middleware that extracts req.user from the token
-// router.use(protect); 
+router.use(verifyToken);
 
-router.post("/", verifyToken, createReview);
-router.get("/user/:userId", verifyToken, getUserReviews);
+// Get pending ratings for the logged-in user.
+router.get("/pending", getPendingReviews);
+
+// Get reviews received by a user.
+router.get("/user/:userId", getUserReviews);
+
+// Submit a rating.
+router.post("/", createReview);
 
 export default router;

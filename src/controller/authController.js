@@ -313,216 +313,267 @@ const sendOtp = async (req, res) => {
 };
 
 
+const OTP_ATTEMPTS = 3;
+const OTP_DURATION = 10 * 60 * 1000;
+const attempts = new Map();
+
 export const verifyOtp = async (req, res) => {
-    try {
-        const { mobileNumber, otp, invitationToken } = req.body || {};
+  try {
+    const { mobileNumber, otp, invitationToken } = req.body || {};
 
-        // 1. Validate input
-        if (!mobileNumber || !otp || !invitationToken) {
-            return res.status(400).json({
-                success: false,
-                message: "Mobile number, OTP and invitation token are required",
-            });
-        }
-
-        // 2. Normalize mobile number
-        let phoneNumber = String(mobileNumber)
-            .trim()
-            .replace(/[\s()-]/g, "");
-
-        if (!phoneNumber.startsWith("+")) {
-            if (phoneNumber.length === 10) {
-                phoneNumber = `+91${phoneNumber}`;
-            } else if (
-                phoneNumber.length === 11 &&
-                phoneNumber.startsWith("1")
-            ) {
-                phoneNumber = `+${phoneNumber}`;
-            } else if (
-                phoneNumber.length === 12 &&
-                phoneNumber.startsWith("91")
-            ) {
-                phoneNumber = `+${phoneNumber}`;
-            }
-        }
-
-        if (!/^\+[1-9]\d{7,14}$/.test(phoneNumber)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid mobile number",
-            });
-        }
-
-        // 3. Validate OTP format
-        const otpValue = String(otp).trim();
-
-        if (!/^\d{6}$/.test(otpValue)) {
-            return res.status(400).json({
-                success: false,
-                message: "OTP must be 6 digits",
-            });
-        }
-
-        // 4. Verify OTP
-        if (process.env.NODE_ENV === "development") {
-            // Development-only test OTP
-            if (otpValue !== "123456") {
-                return res.status(400).json({
-                    success: false,
-                    message: "Invalid OTP",
-                });
-            }
-        } else if (process.env.NODE_ENV === "production") {
-            // Keep your current production policy: US numbers only.
-            if (!phoneNumber.startsWith("+1")) {
-                return res.status(400).json({
-                    success: false,
-                    message: "Only US mobile numbers are allowed",
-                });
-            }
-
-            const verificationCheck =
-                await twilioClient.verify.v2
-                    .services(process.env.TWILIO_VERIFY_SID)
-                    .verificationChecks.create({
-                        to: phoneNumber,
-                        code: otpValue,
-                    });
-
-            if (verificationCheck.status !== "approved") {
-                return res.status(400).json({
-                    success: false,
-                    message: "Invalid or expired OTP",
-                });
-            }
-        } else {
-            return res.status(500).json({
-                success: false,
-                message: "Invalid NODE_ENV configuration",
-            });
-        }
-
-        // 5. Prevent registration if the mobile is already registered.
-        const existingUser = await User.findOne({
-            mobile: phoneNumber,
-        }).select("_id");
-
-        if (existingUser) {
-            return res.status(409).json({
-                success: false,
-                status: "ALREADY_REGISTERED",
-                message: "An account already exists with this mobile number. Please log in.",
-            });
-        }
-
-        // 6. Resolve the invitation on the backend.
-        let referrerId = null;
-
-        // A. Permanent invite link
-        const invitedUser = await User.findOne({
-            inviteToken: invitationToken,
-        }).select("_id");
-
-        if (invitedUser) {
-            referrerId = invitedUser._id;
-        } else {
-            // B. SMS invitation token
-            const tokenHash = crypto
-                .createHash("sha256")
-                .update(invitationToken)
-                .digest("hex");
-
-            const smsInvite = await ReferralInvitation.findOne({
-                tokenHash,
-                status: "PENDING",
-                expiresAt: { $gt: new Date() },
-            }).select("referrerId");
-
-            if (smsInvite) {
-                referrerId = smsInvite.referrerId;
-            }
-        }
-
-        // C. Existing referral-by-mobile fallback.
-        // Only use it if its referrer is present and valid.
-        const referral = await Referral.findOne({
-            mobile: phoneNumber,
-        });
-
-        if (!referrerId && referral) {
-            referrerId = referral.referredBy;
-        }
-
-        if (!referrerId) {
-            return res.status(400).json({
-                success: false,
-                message: "Your invitation is invalid or expired. Please use a valid invite link.",
-            });
-        }
-
-        // Prevent an invitation from overriding a different existing referrer.
-        if (
-            referral &&
-            referral.referredBy.toString() !== referrerId.toString()
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "This mobile number is associated with a different referrer.",
-            });
-        }
-
-        // Confirm the referrer still exists.
-        const referrerExists = await User.exists({
-            _id: referrerId,
-        });
-
-        if (!referrerExists) {
-            return res.status(400).json({
-                success: false,
-                message: "The referring account could not be found.",
-            });
-        }
-
-        // 7. Update referral status.
-        if (referral) {
-            referral.status = "Verified";
-            await referral.save();
-        } else {
-            await Referral.create({
-                referredBy: referrerId,
-                mobile: phoneNumber,
-                status: "Verified",
-            });
-        }
-
-        // 8. Invalidate older incomplete registration sessions.
-        await registrationSession.deleteMany({
-            mobile: phoneNumber,
-            completedAt: null,
-        });
-
-        // 9. Create a registration-only credential.
-        // This is NOT a normal application/login JWT.
-        const { credential } = await createRegistrationSession({
-            mobile: phoneNumber,
-            referredBy: referrerId,
-        });
-
-        // 10. Return credential to frontend.
-        return res.status(200).json({
-            success: true,
-            message: "OTP verified successfully",
-            registrationCredential: credential,
-            expiresIn: 900,
-        });
-    } catch (error) {
-        console.error("Verify OTP Error:", error);
-
-        return res.status(500).json({
-            success: false,
-            message: "Unable to verify OTP. Please try again.",
-        });
+    // 1. Validate input
+    if (!mobileNumber || !otp || !invitationToken) {
+      return res.status(400).json({
+        success: false,
+        message: "Mobile number, OTP and invitation token are required",
+      });
     }
+
+    // 2. Validate OTP format up front (mirrors login)
+    const otpValue = String(otp).trim();
+    if (!/^\d{6}$/.test(otpValue)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid 6-digit OTP",
+      });
+    }
+
+    // 3. Normalize mobile number — same rules as login
+    let phoneNumber = String(mobileNumber).trim();
+
+    if (phoneNumber.startsWith("+1")) {
+      // already normalized
+    } else if (phoneNumber.startsWith("+91")) {
+      // already normalized
+    } else if (phoneNumber.startsWith("91") && phoneNumber.length === 12) {
+      phoneNumber = `+${phoneNumber}`;
+    } else if (phoneNumber.startsWith("1") && phoneNumber.length === 11) {
+      phoneNumber = `+${phoneNumber}`;
+    } else if (/^[6-9]\d{9}$/.test(phoneNumber)) {
+      phoneNumber = `+91${phoneNumber}`;
+    } else if (/^[2-9]\d{9}$/.test(phoneNumber)) {
+      phoneNumber = `+1${phoneNumber}`;
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid mobile number",
+      });
+    }
+
+    const isIndian = /^\+91[6-9]\d{9}$/.test(phoneNumber);
+    const isUS = /^\+1[2-9]\d{9}$/.test(phoneNumber);
+
+    if (!isIndian && !isUS) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid Indian or US mobile number",
+      });
+    }
+
+    // 4. CHECK EXISTING LOCK (before Twilio — same as login)
+    const attemptData = attempts.get(phoneNumber);
+
+    if (attemptData?.lockedUntil) {
+      const remainingTime = attemptData.lockedUntil - Date.now();
+
+      if (remainingTime > 0) {
+        return res.status(429).json({
+          success: false,
+          message:
+            "Too many incorrect OTP attempts. Please try again after 10 minutes.",
+          attemptsRemaining: 0,
+          lockedUntil: new Date(attemptData.lockedUntil).toISOString(),
+          retryAfterSeconds: Math.ceil(remainingTime / 1000),
+        });
+      }
+
+      attempts.delete(phoneNumber);
+    }
+
+    // 5. VERIFY OTP (same env split as before; no bypass in prod)
+    let isOtpValid = false;
+
+    if (process.env.NODE_ENV === "development") {
+      isOtpValid = otpValue === "123456";
+    } else if (process.env.NODE_ENV === "production") {
+      // Keep your existing prod rule: US numbers only for registration.
+      if (!phoneNumber.startsWith("+1")) {
+        return res.status(400).json({
+          success: false,
+          message: "Only US mobile numbers are allowed",
+        });
+      }
+
+      const verificationCheck = await twilioClient.verify.v2
+        .services(process.env.TWILIO_VERIFY_SID)
+        .verificationChecks.create({
+          to: phoneNumber,
+          code: otpValue,
+        });
+
+      isOtpValid = verificationCheck.status === "approved";
+    } else {
+      return res.status(500).json({
+        success: false,
+        message: "Unsupported server environment",
+      });
+    }
+
+    // 6. HANDLE INCORRECT OTP — identical shape to login
+    if (!isOtpValid) {
+      const currentData = attempts.get(phoneNumber) || {
+        attempts: 0,
+        lockedUntil: null,
+      };
+
+      currentData.attempts += 1;
+      const attemptsRemaining = OTP_ATTEMPTS - currentData.attempts;
+
+      if (currentData.attempts >= OTP_ATTEMPTS) {
+        currentData.lockedUntil = Date.now() + OTP_DURATION;
+        attempts.set(phoneNumber, currentData);
+
+        return res.status(429).json({
+          success: false,
+          message:
+            "You have entered an incorrect OTP 3 times. Please try again after 10 minutes.",
+          attemptsRemaining: 0,
+          lockedUntil: new Date(currentData.lockedUntil).toISOString(),
+          retryAfterSeconds: 600,
+        });
+      }
+
+      attempts.set(phoneNumber, currentData);
+
+      return res.status(400).json({
+        success: false,
+        message: `Incorrect code, please try again. ${attemptsRemaining} attempt${
+          attemptsRemaining === 1 ? "" : "s"
+        } remaining.`,
+        attemptsRemaining,
+      });
+    }
+
+    // ===== OTP is valid =====
+
+    // 7. Prevent registration if already registered.
+    const existingUser = await User.findOne({ mobile: phoneNumber }).select("_id");
+
+    if (existingUser) {
+      // OTP was correct — clear the counter either way.
+      attempts.delete(phoneNumber);
+      return res.status(409).json({
+        success: false,
+        status: "ALREADY_REGISTERED",
+        message:
+          "An account already exists with this mobile number. Please log in.",
+      });
+    }
+
+    // 8. Resolve the invitation
+    let referrerId = null;
+
+    const invitedUser = await User.findOne({
+      inviteToken: invitationToken,
+    }).select("_id");
+
+    if (invitedUser) {
+      referrerId = invitedUser._id;
+    } else {
+      const tokenHash = crypto
+        .createHash("sha256")
+        .update(invitationToken)
+        .digest("hex");
+
+      const smsInvite = await ReferralInvitation.findOne({
+        tokenHash,
+        status: "PENDING",
+        expiresAt: { $gt: new Date() },
+      }).select("referrerId");
+
+      if (smsInvite) {
+        referrerId = smsInvite.referrerId;
+      }
+    }
+
+    const referral = await Referral.findOne({ mobile: phoneNumber });
+
+    if (!referrerId && referral) {
+      referrerId = referral.referredBy;
+    }
+
+    if (!referrerId) {
+      // OTP correct, invite bad → clear so a broken link doesn't burn attempts.
+      attempts.delete(phoneNumber);
+      return res.status(400).json({
+        success: false,
+        message:
+          "Your invitation is invalid or expired. Please use a valid invite link.",
+      });
+    }
+
+    if (
+      referral &&
+      referral.referredBy.toString() !== referrerId.toString()
+    ) {
+      attempts.delete(phoneNumber);
+      return res.status(400).json({
+        success: false,
+        message:
+          "This mobile number is associated with a different referrer.",
+      });
+    }
+
+    const referrerExists = await User.exists({ _id: referrerId });
+    if (!referrerExists) {
+      attempts.delete(phoneNumber);
+      return res.status(400).json({
+        success: false,
+        message: "The referring account could not be found.",
+      });
+    }
+
+    // 9. Mark referral verified
+    if (referral) {
+      referral.status = "Verified";
+      await referral.save();
+    } else {
+      await Referral.create({
+        referredBy: referrerId,
+        mobile: phoneNumber,
+        status: "Verified",
+      });
+    }
+
+    // 10. Invalidate older incomplete registration sessions
+    await registrationSession.deleteMany({
+      mobile: phoneNumber,
+      completedAt: null,
+    });
+
+    // 11. Create registration credential
+    const { credential } = await createRegistrationSession({
+      mobile: phoneNumber,
+      referredBy: referrerId,
+    });
+
+    // 12. Success → clear counter
+    attempts.delete(phoneNumber);
+
+    return res.status(200).json({
+      success: true,
+      message: "OTP verified successfully",
+      registrationCredential: credential,
+      expiresIn: 900,
+    });
+  } catch (error) {
+    console.error("Verify OTP Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to verify OTP. Please try again.",
+    });
+  }
 };
 
 const login = async (req, res) => {

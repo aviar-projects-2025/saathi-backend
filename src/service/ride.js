@@ -7,6 +7,7 @@ import { getProfileImageSignedUrl } from "../controller/s3Controller.js";
 import { derivePublicLocationLabel } from "../utils/location.js";
 import { autoRejectPendingOnStart } from "./bookride.js";
 import { getUserById } from "../service/user.js"
+import { publicUserFields } from "../utils/ridePrivacy.js";
 
 export const createRideService = async (data) => {
   return await Ride.create(data);
@@ -21,10 +22,19 @@ const enrichRide = async (ride) => {
 
   const userId = ride.createdBy?._id || ride.createdBy;
 
-  const user = userId ? await getUserById(userId) : null;
+  const user = userId
+    ? await User.findById(userId)
+        .select(publicUserFields)
+        .populate(
+          "referredBy",
+          "firstName lastName profileImage city language createdAt"
+        )
+        .lean()
+    : null;
+
   return {
     ...ride,
-    createdBy: user || ride.createdBy,
+    createdBy: user,
     fromPublic:
       ride.fromPublic || derivePublicLocationLabel(ride.from),
     destinationPublic:
@@ -32,7 +42,6 @@ const enrichRide = async (ride) => {
       derivePublicLocationLabel(ride.destination),
   };
 };
-
 const fetchMyRideCategory = async ({ query, pageNumber, limitNumber, skip, sort }) => {
   // ★ TC-4: never return non-US rides even if isUS is missing (legacy)
   const safeQuery = {
@@ -45,8 +54,8 @@ const fetchMyRideCategory = async ({ query, pageNumber, limitNumber, skip, sort 
   const totalRides = await Ride.countDocuments(safeQuery);
 
   const rides = await Ride.find(safeQuery)
-    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt")
     .sort(sort)
     .skip(skip)
     .limit(limitNumber)
@@ -91,7 +100,7 @@ const getMyRidesCategory = async ({ category, userObjectId, pageNumber, limitNum
         $and: [
           { createdBy: userObjectId },
           nonHelpRequestFilter,
-          { travelStatus: { $nin: ["Expired"] } },
+          // { travelStatus: { $nin: ["Expired"] } },
         ],
       },
       pageNumber,
@@ -274,8 +283,9 @@ export const getAllRideService = async ({
   const totalRides = await Ride.countDocuments(query);
 
   const rides = await Ride.find(query)
-    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
+    .select(" -notes")
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt")
     .sort({ startTime: 1 })
     .skip(skip)
     .limit(limitNumber)
@@ -288,7 +298,6 @@ export const getAllRideService = async ({
 
   const ridesWithImageUrls =
     await addRideProfileImageUrlsToList(enriched);
-
 
   return {
     rides: ridesWithImageUrls,
@@ -383,31 +392,39 @@ export const getMyRideCountsService = async ({ userId }) => {
    ═════════════════════════════════════════════════════════════ */
 export const getRideById = async (id) => {
   const ride = await Ride.findById(id)
-    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount")
-    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount");
+    .populate("createdBy", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt")
+    .populate("actualDriver", "firstName lastName profileImage zipcode language ratingAvg ratingCount completedRideCount createdAt");
 
   if (!ride) return null;
   const lean = typeof ride.toObject === "function" ? ride.toObject() : ride;
-  return addRideProfileImageUrls(enrichRide(lean));
+  return addRideProfileImageUrls(await enrichRide(lean));
 };
 
-export const deleteRideService = async (id) => {
-  return await Ride.findByIdAndDelete(id);
+export const deleteRideService = async (id, userId) => {
+  if (!userId) throw new Error("Unauthorized");
+  return await Ride.findOneAndDelete({_id:id,createdBy:userId});
 };
 
-export const updateRideService = async (id, data) => {
-  // ★ TC-19: block edits on expired rides
-  const current = await Ride.findById(id).select("travelStatus status").lean();
-  if (current?.travelStatus === "Expired" || current?.status === "EXPIRED") {
-    throw new Error("This ride has expired and can no longer be edited.");
+
+export const updateRideService = async (id, data, userId) => {
+  if (!userId) throw new Error("Unauthorized");
+  const existingRide = await Ride.findOne({_id:id,createdBy:userId});
+
+  if (!existingRide) {
+    throw new Error("Ride not found");
   }
 
-  await BookRide.updateMany(
-    { rideId: id, status: "PENDING" },
-    { status: "AUTO_REJECTED" }
-  );
+  // Block edits on expired rides.
+  if (
+    existingRide.travelStatus === "Expired" ||
+    existingRide.status === "EXPIRED"
+  ) {
+    throw new Error(
+      "This ride has expired and can no longer be edited."
+    );
+  }
 
-  // ★ TC-19: keep `status` in sync with `travelStatus`
+  // Keep status in sync with travelStatus.
   const derivedStatus =
     data.travelStatus === "Completed"
       ? "COMPLETED"
@@ -418,38 +435,61 @@ export const updateRideService = async (id, data) => {
           : undefined;
 
   const patch = { ...data };
-  if (derivedStatus) patch.status = derivedStatus;
 
-  const existingRide = await Ride.findById(id);
-  const updatedRide = await Ride.findByIdAndUpdate(id, patch, { new: true });
-
-  if (
-    existingRide.travelStatus !== "Completed" &&
-    updatedRide?.travelStatus === "Completed"
-  ) {
-    await User.findByIdAndUpdate(updatedRide.createdBy, {
-      $inc: { completedRideCount: 1 },
-    });
+  if (derivedStatus) {
+    patch.status = derivedStatus;
   }
 
-  /* ──────────────────────────────────────────────────────────
-     ★ NEW: when a ride transitions to "Started", auto-reject
-     any pending seats that were never approved before the
-     ride began. Approved seats stay intact.
-     Runs on BOTH ride kinds — offer rides started by the owner
-     and matched request rides started by the helper-driver.
-     ────────────────────────────────────────────────────────── */
+  const updatedRide = await Ride.findOneAndUpdate(
+    {_id:id,createdBy:userId,travelStatus:existingRide.travelStatus},
+    {$set:patch},
+    { new: true, runValidators:true }
+  );
+
+  if (!updatedRide) {
+    throw new Error("Ride not found");
+  }
+
+  const previousStatus = existingRide.travelStatus;
+  const currentStatus = updatedRide.travelStatus;
+
+  // Increment completed ride count.
   if (
-    updatedRide?.travelStatus === "Started" &&
-    existingRide?.travelStatus !== "Started"
+    previousStatus !== "Completed" &&
+    currentStatus === "Completed"
+  ) {
+    await User.findByIdAndUpdate(
+      updatedRide.createdBy,
+      {
+        $inc: {
+          completedRideCount: 1,
+        },
+      }
+    );
+  }
+
+  // Auto-reject pending seats and notify requested users
+  // when the ride starts or completes.
+  if (
+    ["Started", "Completed"].includes(currentStatus) &&
+    previousStatus !== currentStatus
   ) {
     try {
-      await autoRejectPendingOnStart(updatedRide._id);
+      const result = await autoRejectPendingOnStart(
+        updatedRide._id,
+        currentStatus
+      );
+
+      // console.log(
+      //   "[RIDE][AUTO_REJECT]",
+      //   updatedRide._id.toString(),
+      //   "Rejected bookings:",
+      //   result.modifiedCount
+      // );
+
     } catch (autoRejectErr) {
-      // Never fail the start transition because of the cleanup —
-      // log so you can replay it manually if it ever fails.
       console.error(
-        "[RIDE_START][AUTO_REJECT_FAILED]",
+        "[RIDE][AUTO_REJECT_FAILED]",
         updatedRide._id,
         autoRejectErr.message
       );
@@ -458,6 +498,7 @@ export const updateRideService = async (id, data) => {
 
   return updatedRide;
 };
+
 
 /* ═════════════════════════════════════════════════════════════
    HELPERS
