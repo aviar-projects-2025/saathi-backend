@@ -1,3 +1,5 @@
+import { normalizePhoneNumber } from "../utils/phoneNumber.js";
+import { clearOtpVerificationLimits } from "../middleware/rateLimiter.js";
 import User from '../model/user.js';
 import OTP from '../model/OTP.js';
 import {
@@ -17,8 +19,23 @@ import {
 import registrationSession from '../model/registrationSession.js';
 
 
+
+const checkTwilioOtp = async (phoneNumber, code) => {
+    if (process.env.NODE_ENV === "development") return String(code).trim() === "123456";
+    if (process.env.NODE_ENV !== "production") throw new Error("Unsupported server environment");
+    if (String(code).trim() === "123456") return false;
+    try {
+        const result = await twilioClient.verify.v2.services(process.env.TWILIO_VERIFY_SID)
+            .verificationChecks.create({ to: phoneNumber, code: String(code).trim() });
+        return result.status === "approved";
+    } catch (error) {
+        if (error.status === 404 || error.code === 20404) return false;
+        throw error;
+    }
+};
+
 const generateOTP = () => {
-    return Math.floor(100000 + Math.random() * 900000).toString();
+    return crypto.randomInt(100000, 1000000).toString();
 };
 
 const generateToken = () => {
@@ -34,43 +51,7 @@ const generateReferralCode = () => {
     return result;
 };
 
-const normalizeMobileNumber = (mobileNumber) => {
-    if (!mobileNumber) {
-        return null;
-    }
-
-    let phone = mobileNumber.toString().trim();
-
-    // Remove spaces, brackets, hyphens
-    phone = phone.replace(/[\s()-]/g, "");
-
-    // Already E.164
-    if (phone.startsWith("+")) {
-        return phone;
-    }
-
-    // 10-digit Indian number
-    if (phone.length === 10 && phone.startsWith("9")) {
-        return `+91${phone}`;
-    }
-
-    // 10-digit US number
-    if (phone.length === 10) {
-        return `+1${phone}`;
-    }
-
-    // 91XXXXXXXXXX
-    if (phone.length === 12 && phone.startsWith("91")) {
-        return `+${phone}`;
-    }
-
-    // 1XXXXXXXXXX
-    if (phone.length === 11 && phone.startsWith("1")) {
-        return `+${phone}`;
-    }
-
-    return null;
-};
+const normalizeMobileNumber = normalizePhoneNumber;
 
 const createJWT = (userId, email) => {
     return jwt.sign(
@@ -87,13 +68,14 @@ const register = async (req, res) => {
             lastName,
             password,
             gender,
-            mobile,
+            mobile: rawMobile,
             bio,
             city,
             language,
             dob,
         } = req.body;
 
+        const mobile = normalizePhoneNumber(rawMobile);
         // 1. Validate required fields
         if (!firstName || !lastName || !password || !mobile) {
             return res.status(400).json({
@@ -338,37 +320,8 @@ export const verifyOtp = async (req, res) => {
       });
     }
 
-    // 3. Normalize mobile number — same rules as login
-    let phoneNumber = String(mobileNumber).trim();
-
-    if (phoneNumber.startsWith("+1")) {
-      // already normalized
-    } else if (phoneNumber.startsWith("+91")) {
-      // already normalized
-    } else if (phoneNumber.startsWith("91") && phoneNumber.length === 12) {
-      phoneNumber = `+${phoneNumber}`;
-    } else if (phoneNumber.startsWith("1") && phoneNumber.length === 11) {
-      phoneNumber = `+${phoneNumber}`;
-    } else if (/^[6-9]\d{9}$/.test(phoneNumber)) {
-      phoneNumber = `+91${phoneNumber}`;
-    } else if (/^[2-9]\d{9}$/.test(phoneNumber)) {
-      phoneNumber = `+1${phoneNumber}`;
-    } else {
-      return res.status(400).json({
-        success: false,
-        message: "Please enter a valid mobile number",
-      });
-    }
-
-    const isIndian = /^\+91[6-9]\d{9}$/.test(phoneNumber);
-    const isUS = /^\+1[2-9]\d{9}$/.test(phoneNumber);
-
-    if (!isIndian && !isUS) {
-      return res.status(400).json({
-        success: false,
-        message: "Please enter a valid Indian or US mobile number",
-      });
-    }
+        const phoneNumber = normalizePhoneNumber(mobileNumber);
+        if (!phoneNumber) return res.status(400).json({ success: false, message: "Invalid mobile number" });
 
     // 4. CHECK EXISTING LOCK (before Twilio — same as login)
     const attemptData = attempts.get(phoneNumber);
@@ -404,12 +357,7 @@ export const verifyOtp = async (req, res) => {
         });
       }
 
-      const verificationCheck = await twilioClient.verify.v2
-        .services(process.env.TWILIO_VERIFY_SID)
-        .verificationChecks.create({
-          to: phoneNumber,
-          code: otpValue,
-        });
+      const verificationCheck = { status: await checkTwilioOtp(phoneNumber, otpValue) ? "approved" : "pending" };
 
       isOtpValid = verificationCheck.status === "approved";
     } else {
@@ -557,6 +505,7 @@ export const verifyOtp = async (req, res) => {
       referredBy: referrerId,
     });
 
+        await clearOtpVerificationLimits(phoneNumber);
     // 12. Success → clear counter
     attempts.delete(phoneNumber);
 
@@ -645,48 +594,8 @@ export const sendLoginOtp = async (req, res) => {
         // NORMALIZE MOBILE NUMBER
         // =====================================================
 
-        let phoneNumber = mobileNumber.toString().trim();
-
-        console.log(phoneNumber, 'phoneNumber');
-
-        // Detect country based on input (works in ALL environments)
-        if (phoneNumber.startsWith("+1")) {
-            // Already correct US
-        } else if (phoneNumber.startsWith("+91")) {
-            // Already correct India
-        } else if (
-            phoneNumber.startsWith("91") &&
-            phoneNumber.length === 12
-        ) {
-            phoneNumber = `+${phoneNumber}`;
-        } else if (
-            phoneNumber.startsWith("1") &&
-            phoneNumber.length === 11
-        ) {
-            phoneNumber = `+${phoneNumber}`;
-        } else if (/^[6-9]\d{9}$/.test(phoneNumber)) {
-            // 10-digit Indian number
-            phoneNumber = `+91${phoneNumber}`;
-        } else if (/^[2-9]\d{9}$/.test(phoneNumber)) {
-            // 10-digit US number
-            phoneNumber = `+1${phoneNumber}`;
-        } else {
-            return res.status(400).json({
-                success: false,
-                message: "Please enter a valid mobile number",
-            });
-        }
-
-        // Final validation — accept EITHER US or India
-        const isIndian = /^\+91[6-9]\d{9}$/.test(phoneNumber);
-        const isUS = /^\+1[2-9]\d{9}$/.test(phoneNumber);
-
-        if (!isIndian && !isUS) {
-            return res.status(400).json({
-                success: false,
-                message: "Please enter a valid Indian or US mobile number",
-            });
-        }
+        const phoneNumber = normalizePhoneNumber(mobileNumber);
+        if (!phoneNumber) return res.status(400).json({ success: false, message: "Invalid mobile number" });
 
         // =====================================================
         // CHECK REFERRAL
@@ -770,30 +679,10 @@ export const sendLoginOtp = async (req, res) => {
             if (process.env.NODE_ENV === "development") {
                 const developmentOtp = "123456";
 
-                console.log("====================================");
-                console.log("DEVELOPMENT LOGIN OTP");
-                console.log("Mobile:", phoneNumber);
-                console.log("OTP:", developmentOtp);
-                console.log("====================================");
 
-                return res.status(200).json({
-                    success: true,
-                    status: "OTP_SENT",
-                    message: "OTP sent successfully",
-                    development: true,
-                });
-            }
 
-            // PROD bypass for test number — fixed (string compare)
-            if (
-                process.env.NODE_ENV === "production" &&
-                phoneNumber === "+19600698332"
-            ) {
-                console.log("====================================");
-                console.log("PRODUCTION TEST OTP");
-                console.log("Mobile:", phoneNumber);
-                console.log("OTP:", "123456");
-                console.log("====================================");
+
+
 
                 return res.status(200).json({
                     success: true,
@@ -812,7 +701,6 @@ export const sendLoginOtp = async (req, res) => {
                     channel: "sms",
                 });
 
-            console.log(phoneNumber, 'phoneNumber');
 
             return res.status(200).json({
                 success: true,
@@ -875,34 +763,8 @@ export const verifyLoginOtp = async (req, res) => {
         // NORMALIZE MOBILE NUMBER (country-agnostic, all envs)
         // =====================================================
 
-        let phoneNumber = mobileNumber.toString().trim();
-
-        if (phoneNumber.startsWith("+1")) {
-        } else if (phoneNumber.startsWith("+91")) {
-        } else if (phoneNumber.startsWith("91") && phoneNumber.length === 12) {
-            phoneNumber = `+${phoneNumber}`;
-        } else if (phoneNumber.startsWith("1") && phoneNumber.length === 11) {
-            phoneNumber = `+${phoneNumber}`;
-        } else if (/^[6-9]\d{9}$/.test(phoneNumber)) {
-            phoneNumber = `+91${phoneNumber}`;
-        } else if (/^[2-9]\d{9}$/.test(phoneNumber)) {
-            phoneNumber = `+1${phoneNumber}`;
-        } else {
-            return res.status(400).json({
-                success: false,
-                message: "Please enter a valid mobile number",
-            });
-        }
-
-        const isIndian = /^\+91[6-9]\d{9}$/.test(phoneNumber);
-        const isUS = /^\+1[2-9]\d{9}$/.test(phoneNumber);
-
-        if (!isIndian && !isUS) {
-            return res.status(400).json({
-                success: false,
-                message: "Please enter a valid Indian or US mobile number",
-            });
-        }
+        const phoneNumber = normalizePhoneNumber(mobileNumber);
+        if (!phoneNumber) return res.status(400).json({ success: false, message: "Invalid mobile number" });
 
         // =====================================================
         // CHECK EXISTING LOCK
@@ -977,21 +839,7 @@ export const verifyLoginOtp = async (req, res) => {
             isOtpValid = otpValue === "123456";
         } else if (process.env.NODE_ENV === "production") {
 
-            // PROD bypass for test number — fixed string compare
-            if (phoneNumber === "+19600698332") {
-                isOtpValid = otpValue === "123456";
-            } else {
-                const verificationCheck =
-                    await twilioClient.verify.v2
-                        .services(process.env.TWILIO_VERIFY_SID)
-                        .verificationChecks
-                        .create({
-                            to: phoneNumber,
-                            code: otpValue,
-                        });
-
-                isOtpValid = verificationCheck.status === "approved";
-            }
+            isOtpValid = await checkTwilioOtp(phoneNumber, otpValue);
         } else {
             return res.status(500).json({
                 success: false,
@@ -1039,6 +887,7 @@ export const verifyLoginOtp = async (req, res) => {
         otpAttempts.delete(phoneNumber);
 
         // =====================================================
+        await clearOtpVerificationLimits(phoneNumber);
         // CREATE JWT
         // =====================================================
 
@@ -1093,9 +942,9 @@ const forgotPassword = async (req, res) => {
         }
 
         // Remove spaces if any
-        const phoneNumber = mobileNumber.replace(/\s/g, "");
+        const phoneNumber = normalizePhoneNumber(mobileNumber);
 
-        if (!/^\+\d{11,15}$/.test(phoneNumber)) {
+        if (!phoneNumber) {
             return res.status(400).json({
                 success: false,
                 message: "Please enter a valid mobile number",
@@ -1116,6 +965,8 @@ const forgotPassword = async (req, res) => {
             });
         }
 
+        if (process.env.NODE_ENV === "development") return res.status(200).json({ success: true, message: "OTP sent to your mobile number", development: true });
+        if (process.env.NODE_ENV !== "production") return res.status(503).json({ success: false, message: "Invalid server environment" });
         // Send OTP through Twilio Verify
         const verification = await twilioClient.verify.v2
             .services(process.env.TWILIO_VERIFY_SID)
@@ -1233,7 +1084,7 @@ const resetPassword = async (req, res) => {
         // -----------------------------------
         // Normalize mobile number
         // -----------------------------------
-        const normalizedMobile = mobileNumber
+        const normalizedMobile = normalizePhoneNumber(mobileNumber);
 
 
         // -----------------------------------
@@ -1345,18 +1196,12 @@ export const verifyForgotPasswordOtp = async (req, res) => {
         // -----------------------------------
         // Prepare phone number for Twilio
         // -----------------------------------
-        const phoneNumber = mobileNumber.startsWith("+")
-            ? mobileNumber
-            : `+91${mobileNumber}`;
+        const phoneNumber = normalizePhoneNumber(mobileNumber);
+        if (!phoneNumber) return res.status(400).json({ success: false, message: "Invalid mobile number" });
         // -----------------------------------
         // Verify OTP using Twilio
         // -----------------------------------
-        const verificationCheck = await twilioClient.verify.v2
-            .services(process.env.TWILIO_VERIFY_SID)
-            .verificationChecks.create({
-                to: phoneNumber,
-                code: otp,
-            });
+        const verificationCheck = { status: await checkTwilioOtp(phoneNumber, otp) ? "approved" : "pending" };
 
 
         if (verificationCheck.status !== "approved") {
@@ -1388,6 +1233,7 @@ export const verifyForgotPasswordOtp = async (req, res) => {
         }
 
         // -----------------------------------
+        await clearOtpVerificationLimits(phoneNumber);
         // Create password reset token
         // -----------------------------------
         const resetToken = jwt.sign(
@@ -1426,45 +1272,7 @@ export const verifyForgotPasswordOtp = async (req, res) => {
 };
 
 
-const normalizeChangeMobileNumber = (mobileNumber) => {
-    let phoneNumber = mobileNumber.toString().trim();
-
-    if (process.env.NODE_ENV === "development") {
-        if (phoneNumber.startsWith("+91")) {
-            // Already normalized
-        } else if (
-            phoneNumber.startsWith("91") &&
-            phoneNumber.length === 12
-        ) {
-            phoneNumber = `+${phoneNumber}`;
-        } else {
-            phoneNumber = `+91${phoneNumber}`;
-        }
-
-        if (!/^\+91[6-9]\d{9}$/.test(phoneNumber)) {
-            return null;
-        }
-    } else if (process.env.NODE_ENV === "production") {
-        if (phoneNumber.startsWith("+1")) {
-            // Already normalized
-        } else if (
-            phoneNumber.startsWith("1") &&
-            phoneNumber.length === 11
-        ) {
-            phoneNumber = `+${phoneNumber}`;
-        } else {
-            phoneNumber = `+1${phoneNumber}`;
-        }
-
-        if (!/^\+1[2-9]\d{9}$/.test(phoneNumber)) {
-            return null;
-        }
-    } else {
-        return null;
-    }
-
-    return phoneNumber;
-};
+const normalizeChangeMobileNumber = normalizePhoneNumber;
 
 export const sendChangeMobileOtp = async (req, res) => {
     try {
@@ -1560,12 +1368,11 @@ export const sendChangeMobileOtp = async (req, res) => {
 
         // DEVELOPMENT OTP
         if (process.env.NODE_ENV === "development") {
-            console.log("=================================");
-            console.log("Development Change Mobile OTP");
-            console.log("User:", userId);
-            console.log("New Mobile:", phoneNumber);
-            console.log("OTP: 123456");
-            console.log("=================================");
+
+
+
+
+
 
             return res.status(200).json({
                 success: true,
@@ -1682,12 +1489,7 @@ export const verifyChangeMobileOtp = async (req, res) => {
                 });
             }
         } else {
-            const verificationCheck = await twilioClient.verify.v2
-                .services(process.env.TWILIO_VERIFY_SID)
-                .verificationChecks.create({
-                    to: phoneNumber,
-                    code: otpValue,
-                });
+            const verificationCheck = { status: await checkTwilioOtp(phoneNumber, otpValue) ? "approved" : "pending" };
 
             if (verificationCheck.status !== "approved") {
                 return res.status(400).json({
@@ -1738,6 +1540,7 @@ export const verifyChangeMobileOtp = async (req, res) => {
             });
         }
 
+        await clearOtpVerificationLimits(phoneNumber);
         // UPDATE USER MOBILE
         user.mobile = phoneNumber;
         await user.save();
