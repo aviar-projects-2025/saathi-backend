@@ -53,35 +53,74 @@ export const getAllUsers = async () => {
 
 // ★ FIXED: Attach signed URL for the main user AND the referredBy user
 
-export const getUserById = async (id) => {
-  const user = await User.findById(id)
-    .populate(
-      "referredBy",
-      "firstName lastName profileImage city language createdAt"
-    )
-    .lean();
+export const getUserById = async (id, loggedInUserId) => {
 
-  if (!user) return null;
+    const isOwnProfile =
+        !!loggedInUserId &&
+        String(id) === String(loggedInUserId);
+        
+    // Fields visible to other members
+    const publicFields = [
+        "_id",
+        "firstName",
+        "lastName",
+        "profileImage",
+        "bio",
+        "city",
+        "language",
+        "createdAt",
+        "completedRideCount",
+        "ratingCount",
+        "ratingAvg",
+        "referredBy",
+    ];
 
-  const userWithUrl = await attachSignedProfileUrl(user);
+    // Additional fields visible only to the account owner
+    const privateFields = [
+        "mobile",
+        "dob",
+        "gender",
+        "zipcode",
+        "referralCode",
+        "refApprove",
+        "role",
+        "isMessageApproved",
+        "updatedAt",
+    ];
 
-  if (
-    userWithUrl.referredBy &&
-    typeof userWithUrl.referredBy === "object"
-  ) {
-    userWithUrl.referredBy = await attachSignedProfileUrl(
-      userWithUrl.referredBy
-    );
-  }
+    const selectedFields = isOwnProfile
+        ? [...publicFields, ...privateFields]
+        : publicFields;
 
-  const membersReferred = await User.countDocuments({
-    referredBy: id,
-  });
+    const user = await User.findById(id)
+        .select(selectedFields.join(" "))
+        .populate(
+            "referredBy",
+            "_id firstName lastName profileImage city language createdAt"
+        )
+        .lean();
 
-  return {
-    ...userWithUrl,
-    membersReferred,
-  };
+    if (!user) return null;
+
+    const userWithUrl = await attachSignedProfileUrl(user);
+
+    if (
+        userWithUrl.referredBy &&
+        typeof userWithUrl.referredBy === "object"
+    ) {
+        userWithUrl.referredBy = await attachSignedProfileUrl(
+            userWithUrl.referredBy
+        );
+    }
+
+    const membersReferred = await User.countDocuments({
+        referredBy: id,
+    });
+
+    return {
+        ...userWithUrl,
+        membersReferred,
+    };
 };
 
 

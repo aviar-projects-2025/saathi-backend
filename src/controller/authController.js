@@ -784,23 +784,23 @@ export const sendLoginOtp = async (req, res) => {
             }
 
             // PROD bypass for test number — fixed (string compare)
-            // if (
-            //     process.env.NODE_ENV === "production" &&
-            //     ["+19600698332", "+19600698331"].includes(phoneNumber)
-            // ) {
-            //     console.log("====================================");
-            //     console.log("PRODUCTION TEST OTP");
-            //     console.log("Mobile:", phoneNumber);
-            //     console.log("OTP:", "123456");
-            //     console.log("====================================");
+            if (
+                process.env.NODE_ENV === "production" &&
+                ["+19600698332", "+19600698331"].includes(phoneNumber)
+            ) {
+                console.log("====================================");
+                console.log("PRODUCTION TEST OTP");
+                console.log("Mobile:", phoneNumber);
+                console.log("OTP:", "123456");
+                console.log("====================================");
 
-            //     return res.status(200).json({
-            //         success: true,
-            //         status: "OTP_SENT",
-            //         message: "OTP sent successfully",
-            //         development: true,
-            //     });
-            // }
+                return res.status(200).json({
+                    success: true,
+                    status: "OTP_SENT",
+                    message: "OTP sent successfully",
+                    development: true,
+                });
+            }
 
             // Real Twilio send
             await twilioClient.verify.v2
@@ -977,9 +977,9 @@ export const verifyLoginOtp = async (req, res) => {
         } else if (process.env.NODE_ENV === "production") {
 
             // PROD bypass for test number — fixed string compare
-            // if (phoneNumber === "+19600698332" || "+19600698331") {
-            //     isOtpValid = otpValue === "123456";
-            // } else {
+            if (phoneNumber === "+19600698332" || "+19600698331") {
+                isOtpValid = otpValue === "123456";
+            } else {
                 const verificationCheck =
                     await twilioClient.verify.v2
                         .services(process.env.TWILIO_VERIFY_SID)
@@ -990,7 +990,7 @@ export const verifyLoginOtp = async (req, res) => {
                         });
 
                 isOtpValid = verificationCheck.status === "approved";
-            // }
+            }
         } else {
             return res.status(500).json({
                 success: false,

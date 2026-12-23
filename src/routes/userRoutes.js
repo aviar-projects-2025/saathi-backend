@@ -30,7 +30,7 @@ router.get("/upload-signature", getUploadSignature);
 
 // ✅ dynamic route LAST
 router.get("/me", verifyToken, getMe);
-router.get("/:id", getSingleUser);
+router.get("/:id", verifyToken, getSingleUser);
 
 
 export default router;
