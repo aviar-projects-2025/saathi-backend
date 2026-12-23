@@ -238,7 +238,30 @@ export const getUsers = async (req, res) => {
 export const getSingleUser = async (req, res) => {
   try {
     const { id } = req.params;
-    const user = await getUserById(id);
+
+    // Get authenticated user ID from verifyToken middleware
+    const loggedInUserId =
+      req.user?.userId ||
+      req.user?.id ||
+      req.user?._id;
+
+    if (!loggedInUserId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    // Validate MongoDB ObjectId
+    if (!/^[a-fA-F0-9]{24}$/.test(id || "")) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user ID",
+      });
+    }
+
+    // Pass both IDs to enforce field-level authorization
+    const user = await getUserById(id, loggedInUserId);
 
     if (!user) {
       return res.status(404).json({
@@ -247,55 +270,25 @@ export const getSingleUser = async (req, res) => {
       });
     }
 
-    // Convert to plain object
+    // Convert to plain object if necessary
     const userData =
       typeof user.toObject === "function"
         ? user.toObject()
         : { ...user };
 
-    // 1. Sign the user's own profile image
-    let profileImageUrl = null;
-    if (userData.profileImage) {
-      try {
-        profileImageUrl = await getProfileImageSignedUrl(
-          userData.profileImage
-        );
-      } catch (error) {
-        console.error("Failed to generate profile image URL:", error);
-      }
-    }
+    // Ensure createdAt exists
+    let createdAt =
+      userData.createdAt ||
+      userData.created_at ||
+      userData.joinedAt ||
+      null;
 
-    // 2. Sign the referrer's profile image (referredBy is now populated)
-    let referredByData = userData.referredBy;
-    if (
-      referredByData &&
-      typeof referredByData === "object" &&
-      referredByData.profileImage
-    ) {
-      let referredByImageUrl = null;
-      try {
-        referredByImageUrl = await getProfileImageSignedUrl(
-          referredByData.profileImage
-        );
-      } catch (error) {
-        console.error("Failed to generate referrer image URL:", error);
-      }
-      referredByData = {
-        ...referredByData,
-        profileImageUrl: referredByImageUrl,
-      };
-    }
-
-    // 3. ★ Ensure createdAt exists — fall back to ObjectId timestamp
-    let createdAt = userData.createdAt || userData.created_at || userData.joinedAt;
     if (!createdAt && userData._id) {
-      try {
-        const ts = parseInt(String(userData._id).substring(0, 8), 16) * 1000;
-        if (!isNaN(ts)) {
-          createdAt = new Date(ts).toISOString();
-        }
-      } catch (e) {
-        console.warn("Could not derive createdAt from ObjectId:", e.message);
+      const ts =
+        parseInt(String(userData._id).substring(0, 8), 16) * 1000;
+
+      if (!isNaN(ts)) {
+        createdAt = new Date(ts).toISOString();
       }
     }
 
@@ -303,16 +296,18 @@ export const getSingleUser = async (req, res) => {
       success: true,
       data: {
         ...userData,
-        createdAt,          // ★ always present
-        profileImageUrl,
-        referredBy: referredByData,
+        createdAt,
+        profileImageUrl: userData.profileImageUrl || null,
+        referredBy: userData.referredBy || null,
       },
     });
+
   } catch (error) {
-    console.error("getSingleUser error:", error);
+    console.error("getSingleUser error:", error.name);
+
     return res.status(500).json({
       success: false,
-      message: error.message,
+      message: "Failed to fetch user details",
     });
   }
 };
